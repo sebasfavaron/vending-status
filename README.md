@@ -102,18 +102,18 @@ Beetwallet amount anomaly warning:
 `.github/workflows/monthly-sales-report.yml` sends the Adidas monthly report on the 1st at
 07:00 Buenos Aires (it replaces `ballbox-monthly-sales-report.timer` on the Pi).
 
+No review step since 2026-12-01: the cron sends straight to `recipient_emails`, with
+`MONTHLY_REPORT_CC_EMAILS` (secret, comma-separated) in cc so Ballbox keeps a copy.
+
 | send mode | what happens |
 |---|---|
 | `render` | fetch Beetwallet, build the report, no email |
-| `preview` (default) | render + review copy to `review_recipient_emails` |
-| `client` | preview, then the real send to `recipient_emails`, after approval in the `adidas-client` environment |
+| `send` (default, and the cron) | render + send to the client, Ballbox in cc |
 
-The cron uses the repo variable `MONTHLY_REPORT_SEND_MODE`; a manual run uses the `send_mode`
-input. The client job refuses to run when `adidas-client` has no required reviewer, for a
-month before 2026-10 (sent from the Pi), and for a month that already has a
+It refuses a month before 2026-11 (sent from the Pi) and a month that already has a
 `monthly-report-sent-YYYY-MM` artifact, unless `force` is set.
 
-Secrets: `BEET_USERNAME`, `BEET_PASSWORD`, `RESEND_API_KEY`, and `MONTHLY_REPORT_CONFIG_TGZ_B64`,
+Secrets: `BEET_USERNAME`, `BEET_PASSWORD`, `RESEND_API_KEY`, `MONTHLY_REPORT_CC_EMAILS`, and `MONTHLY_REPORT_CONFIG_TGZ_B64`,
 a base64 tarball of `config/monthly_sales_report.json`, `config/adidas_slot_products.json` and
 `config/machines_metadata.json`. Rebuild it whenever one of those changes:
 

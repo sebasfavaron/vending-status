@@ -1,4 +1,4 @@
-"""Who send_monthly_sales_report.py emails in each mode.
+"""Who send_monthly_sales_report.py emails, and when it refuses.
 
 Fixtures are fake (no real addresses or sales). Resend is mocked; nothing leaves the machine.
 
@@ -25,7 +25,7 @@ os.environ["RESEND_API_KEY"] = "test-key"
 import send_monthly_sales_report as report  # noqa: E402
 
 CLIENT = ["client@example.com"]
-REVIEW = ["review@example.com"]
+CC = ["ballbox@example.com"]
 
 
 def write_fixtures(base: Path) -> Path:
@@ -36,7 +36,7 @@ def write_fixtures(base: Path) -> Path:
     config = {
         "enabled": True,
         "recipient_emails": CLIENT,
-        "review_recipient_emails": REVIEW,
+        "client_send_cc_emails": CC,
         "operations_path": str(base / "data" / "ops.json"),
         "inventory_path": str(base / "missing-inventory.json"),
         "mapping_path": str(base / "mapping.json"),
@@ -52,8 +52,7 @@ class MonthlySalesReportRecipients(unittest.TestCase):
     def setUp(self):
         self.base = Path(tempfile.mkdtemp(dir=TMP.name))
         self.config = write_fixtures(self.base)
-        for log in (report.SENT_LOG_PATH, report.REVIEWED_LOG_PATH):
-            log.unlink(missing_ok=True)
+        report.SENT_LOG_PATH.unlink(missing_ok=True)
 
     def run_main(self, *extra):
         argv = ["send_monthly_sales_report.py", "--config", str(self.config), "--month", "2026-10", *extra]
@@ -66,34 +65,33 @@ class MonthlySalesReportRecipients(unittest.TestCase):
                 code = report.main()
             except SystemExit as exc:
                 code = exc.code
-        return code, [call.kwargs["json"]["to"] for call in post.call_args_list]
+        return code, [(call.kwargs["json"]["to"], call.kwargs["json"].get("cc")) for call in post.call_args_list]
 
     def test_dry_run_sends_nothing(self):
         code, sent_to = self.run_main("--dry-run")
         self.assertEqual(code, 0)
         self.assertEqual(sent_to, [])
 
-    def test_default_mode_emails_review_list_only(self):
+    def test_sends_to_the_client_with_ballbox_in_cc(self):
         code, sent_to = self.run_main()
         self.assertEqual(code, 0)
-        self.assertEqual(sent_to, [REVIEW])
-        self.assertTrue(report.REVIEWED_LOG_PATH.exists())
-        self.assertFalse(report.SENT_LOG_PATH.exists())
+        self.assertEqual(sent_to, [(CLIENT, CC)])
+        self.assertTrue(report.SENT_LOG_PATH.exists())
 
-    def test_client_send_refused_without_a_review(self):
-        code, sent_to = self.run_main("--confirm-send")
-        self.assertNotEqual(code, 0)
-        self.assertEqual(sent_to, [])
+    def test_cc_env_adds_to_the_config_list(self):
+        with mock.patch.dict(os.environ, {"MONTHLY_REPORT_CC_EMAILS": "extra@example.com, ballbox@example.com"}):
+            code, sent_to = self.run_main()
+        self.assertEqual(code, 0)
+        self.assertEqual(sent_to, [(CLIENT, [*CC, "extra@example.com"])])
 
-    def test_client_send_after_review_then_not_twice(self):
+    def test_not_twice_unless_forced(self):
         self.run_main()
-        code, sent_to = self.run_main("--confirm-send")
-        self.assertEqual(code, 0)
-        self.assertEqual(sent_to, [CLIENT])
-        code, sent_to = self.run_main("--confirm-send")
+        code, sent_to = self.run_main()
         self.assertEqual(code, 0)
         self.assertEqual(sent_to, [])
-
+        code, sent_to = self.run_main("--force")
+        self.assertEqual(code, 0)
+        self.assertEqual(sent_to, [(CLIENT, CC)])
 
 if __name__ == "__main__":
     unittest.main()
