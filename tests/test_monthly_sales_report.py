@@ -112,6 +112,8 @@ class MonthlySalesReportRecipients(unittest.TestCase):
             self.assertIn("MaquinaDos", emails[to])
         self.assertNotIn("MaquinaOtra", "".join(emails.values()))
         self.assertTrue(report.SENT_LOG_PATH.exists())
+        # Every email links to where it is turned off.
+        self.assertIn('apagalo en <a href="https://ballbox.app/mis-maquinas/cuenta"', emails["ana@club.example"])
 
     def test_turned_off_people_get_nothing_and_every_send_is_logged_in_ballbox(self):
         code, emails, _ = self.run_main()

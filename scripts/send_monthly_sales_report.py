@@ -29,6 +29,8 @@ BALLBOX_BASE_URL = (os.environ.get("BALLBOX_BASE_URL") or "https://ballbox.app")
 BALLBOX_RECIPIENTS_URL = BALLBOX_BASE_URL + "/api/internal/machine-recipients"
 # Every send (and every person who turned the report off) is logged in Ballbox's /admin/emails.
 BALLBOX_EMAIL_LOG_URL = BALLBOX_BASE_URL + "/api/internal/email-log"
+# Ballbox's Mi cuenta, where a recipient turns this report off. Every email says so at the bottom.
+PREFERENCES_URL = BALLBOX_BASE_URL + "/mis-maquinas/cuenta"
 TIMEOUT = 30
 # The Pi keeps these logs on disk across months. GitHub Actions has no disk between runs, so
 # the workflow points this at a temp dir it fills from (and saves to) run artifacts.
@@ -485,6 +487,7 @@ def build_text_body(report: dict[str, Any], lessee_label: str) -> str:
     for row in report["by_product"]:
         status = ", ".join(row["price_status_labels"])
         lines.append(f"- {row['product']}: {row['ventas']} ventas · {money(row['monto_total'])} · {status}")
+    lines.extend(["", f"Para dejar de recibirlo, apagalo en Mi cuenta: {PREFERENCES_URL}"])
     return "\n".join(lines)
 
 
@@ -667,7 +670,7 @@ def build_html_body(report: dict[str, Any], machine_report: dict[str, Any], less
                 {machine_mix_section}
                 <h3 class="bbm-heading" style="margin:28px 0 10px 0;font-size:18px;color:#111827">Monto por producto</h3>
                 <div class="bbm-panel" style="background:#ffffff;border:1px solid #e9ecf1;border-radius:18px;padding:18px;">{revenue_product_chart}</div>
-                <p class="bbm-muted" style="margin:28px 0 0 0;font-size:12px;line-height:1.7;color:#667085;">Reporte generado desde las ventas registradas del período.</p>
+                <p class="bbm-muted" style="margin:28px 0 0 0;font-size:12px;line-height:1.7;color:#667085;">Reporte generado desde las ventas registradas del período.<br />Para dejar de recibirlo, apagalo en <a href="{escape(PREFERENCES_URL)}" style="color:#2c8799;text-decoration:underline;">Mi cuenta</a>.</p>
               </td>
             </tr>
           </table>
