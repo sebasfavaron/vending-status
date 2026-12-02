@@ -28,6 +28,7 @@ import send_monthly_sales_report as report  # noqa: E402
 
 CC = ["ballbox@example.com"]
 ACCESS = {"m1": ["ana@club.example", "noe@lessee.example"], "m2": ["noe@lessee.example"], "m3": ["other@else.example"]}
+TURNED_OFF = {"m2": ["quiet@lessee.example"]}
 
 
 def write_fixtures(base: Path) -> Path:
@@ -62,17 +63,22 @@ class MonthlySalesReportRecipients(unittest.TestCase):
         self.config = write_fixtures(self.base)
         report.SENT_LOG_PATH.unlink(missing_ok=True)
         self.access = ACCESS
+        self.turned_off = TURNED_OFF
 
     def run_main(self, *extra):
         argv = ["send_monthly_sales_report.py", "--config", str(self.config), "--month", "2026-10", *extra]
-        asked = []
+        asked, self.logged = [], []
 
         def post(url, **kwargs):
             response = mock.Mock()
             if url == report.BALLBOX_RECIPIENTS_URL:
                 ids = kwargs["json"]["externalMachineIds"]
                 asked.append(ids)
-                response.json.return_value = {"ok": True, "machines": [{"externalMachineId": i, "emails": self.access.get(i, [])} for i in ids]}
+                response.json.return_value = {"ok": True, "machines": [{"externalMachineId": i, "machineId": f"vm_{i}", "emails": self.access.get(i, []),
+                                                                        "turnedOff": self.turned_off.get(i, [])} for i in ids]}
+            elif url == report.BALLBOX_EMAIL_LOG_URL:
+                self.logged.extend(kwargs["json"]["entries"])
+                response.json.return_value = {"ok": True}
             else:
                 response.json.return_value = {"id": "resend-test-id"}
             return response
@@ -106,6 +112,18 @@ class MonthlySalesReportRecipients(unittest.TestCase):
             self.assertIn("MaquinaDos", emails[to])
         self.assertNotIn("MaquinaOtra", "".join(emails.values()))
         self.assertTrue(report.SENT_LOG_PATH.exists())
+
+    def test_turned_off_people_get_nothing_and_every_send_is_logged_in_ballbox(self):
+        code, emails, _ = self.run_main()
+        self.assertEqual(code, 0)
+        self.assertNotIn("quiet@lessee.example", emails)
+        logged = {(e["recipient"], e["status"]): e for e in self.logged}
+        self.assertEqual(sorted(logged), sorted([("ballbox@example.com", "sent"), ("ana@club.example", "sent"),
+                                                 ("noe@lessee.example", "sent"), ("quiet@lessee.example", "off")]))
+        self.assertEqual(logged[("ana@club.example", "sent")]["machineIds"], ["vm_m1"])
+        self.assertEqual(logged[("noe@lessee.example", "sent")]["machineIds"], ["vm_m1", "vm_m2"])
+        self.assertEqual(logged[("quiet@lessee.example", "off")]["machineIds"], ["vm_m2"])
+        self.assertEqual(logged[("ana@club.example", "sent")]["resendId"], "resend-test-id")
 
     def test_nobody_with_access_sends_ballbox_copy_and_fails(self):
         self.access = {}
