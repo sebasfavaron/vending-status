@@ -7,12 +7,20 @@
 # BALLBOX_MACHINE_DATA_SHARED_SECRET), except who turned it off in Ballbox's Mi cuenta. Ballbox's copy, with every
 # machine, goes to MONTHLY_REPORT_CC_EMAILS. Every send is logged in Ballbox's /admin/emails.
 #
+# Schedule: GitHub drops or delays cron runs under load (none fired on 2026-12-01 at 10:00 UTC), so
+# the cron runs at an odd minute on the 1st, 2nd and 3rd. A scheduled run sends only when no run
+# has started sending that month (no monthly-report-attempt-YYYY-MM artifact): it covers a dropped
+# run or one that failed before any email, never a half-sent one (Resend's idempotency key only
+# lasts ~24 h, so a retry could email someone twice). A half-sent month needs a manual run; the
+# Ballbox ops digest flags any month without monthly-report-sent-YYYY-MM from the 2nd on.
+#
 # Send mode: workflow_dispatch input `send_mode`; the cron always sends.
 #   render - build the report only, no email (checks secrets and data)
 #   send   - render + send to everyone with access, and Ballbox's copy
 #
 # Guards: refuses a month sent from the Pi (before FIRST_ACTIONS_MONTH) and a month that already
-# has a monthly-report-sent-YYYY-MM artifact, unless `force` is set.
+# has a monthly-report-sent-YYYY-MM artifact, unless `force` is set. A scheduled run that finds
+# the month sent or attempted ends green without sending.
 #
 # This repo is public: logs and artifacts are readable by anyone. Nothing here prints sales
 # figures or addresses, and the rendered HTML is never uploaded.
@@ -21,7 +29,7 @@ name: Monthly sales report
 
 on:
   schedule:
-    - cron: "0 10 1 * *" # 07:00 America/Argentina/Buenos_Aires
+    - cron: "17 10 1-3 * *" # 07:17 America/Argentina/Buenos_Aires, 1st to 3rd (2nd and 3rd are backups)
   workflow_dispatch:
     inputs:
       send_mode:
@@ -51,9 +59,13 @@ env:
   FIRST_ACTIONS_MONTH: "2026-11"
 
 jobs:
-  send:
+  check:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 5
+    outputs:
+      mode: ${{ steps.mode.outputs.mode }}
+      month: ${{ steps.month.outputs.month }}
+      run: ${{ steps.schedule.outputs.run || 'true' }}
     env:
       GH_TOKEN: ${{ github.token }}
       FORCE: ${{ inputs.force || false }}
@@ -76,21 +88,46 @@ jobs:
           echo "month=$month" >> "$GITHUB_OUTPUT"
           echo "month: $month"
 
+      - name: Scheduled run, skip a month already sent or attempted
+        id: schedule
+        if: github.event_name == 'schedule'
+        env:
+          MONTH: ${{ steps.month.outputs.month }}
+        run: |
+          count() { gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$1" --jq '[.artifacts[] | select(.expired == false)] | length'; }
+          if [[ "$(count "monthly-report-sent-$MONTH")" -gt 0 ]]; then
+            echo "run=false" >> "$GITHUB_OUTPUT"; echo "::notice::$MONTH already sent; nothing to do"
+          elif [[ "$(count "monthly-report-attempt-$MONTH")" -gt 0 ]]; then
+            echo "run=false" >> "$GITHUB_OUTPUT"; echo "::warning::$MONTH was attempted but not fully sent; a scheduled run never retries it, run it by hand"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Refuse months sent from the Pi
-        if: steps.mode.outputs.mode == 'send' && env.FORCE != 'true'
+        if: steps.mode.outputs.mode == 'send' && env.FORCE != 'true' && steps.schedule.outputs.run != 'false'
         env:
           MONTH: ${{ steps.month.outputs.month }}
         run: |
           [[ ! "$MONTH" < "$FIRST_ACTIONS_MONTH" ]] || { echo "::error::$MONTH was sent from the Pi; pass force to resend"; exit 1; }
 
       - name: Refuse a month already sent from Actions
-        if: steps.mode.outputs.mode == 'send' && env.FORCE != 'true'
+        if: steps.mode.outputs.mode == 'send' && env.FORCE != 'true' && steps.schedule.outputs.run != 'false'
         env:
           MONTH: ${{ steps.month.outputs.month }}
         run: |
           n="$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=monthly-report-sent-$MONTH" --jq '[.artifacts[] | select(.expired == false)] | length')"
           [[ "$n" -eq 0 ]] || { echo "::error::$MONTH was already sent to the client; pass force to resend"; exit 1; }
 
+  send:
+    needs: check
+    if: needs.check.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      FORCE: ${{ inputs.force || false }}
+      MONTH: ${{ needs.check.outputs.month }}
+      MODE: ${{ needs.check.outputs.mode }}
+    steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
@@ -116,14 +153,24 @@ jobs:
           BEET_PASSWORD: ${{ secrets.BEET_PASSWORD }}
         run: python3 scripts/fetch_beetwallet_operations.py > /dev/null
 
+      # From here on emails can go out: a scheduled backup run must not retry this month.
+      - if: env.MODE == 'send'
+        run: |
+          mkdir -p "$RUNNER_TEMP/attempt"
+          printf '{"month":"%s","started_at":"%s","run_id":"%s"}\n' "$MONTH" "$(date -u +%FT%TZ)" "$GITHUB_RUN_ID" > "$RUNNER_TEMP/attempt/attempt.json"
+      - if: env.MODE == 'send'
+        uses: actions/upload-artifact@v4
+        with:
+          name: monthly-report-attempt-${{ env.MONTH }}
+          path: ${{ runner.temp }}/attempt/attempt.json
+          retention-days: 90
+
       - name: Render and send
         env:
           RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
           BALLBOX_MACHINE_DATA_SHARED_SECRET: ${{ secrets.BALLBOX_MACHINE_DATA_SHARED_SECRET }}
           MONTHLY_REPORT_CC_EMAILS: ${{ secrets.MONTHLY_REPORT_CC_EMAILS }}
           MONTHLY_REPORT_STATE_DIR: ${{ runner.temp }}/state
-          MONTH: ${{ steps.month.outputs.month }}
-          MODE: ${{ steps.mode.outputs.mode }}
         run: |
           [[ "$MODE" == render || -n "$MONTHLY_REPORT_CC_EMAILS" ]] || echo "::warning::secret MONTHLY_REPORT_CC_EMAILS is empty; Ballbox gets no copy"
           args=(--month "$MONTH" --preview-path "$RUNNER_TEMP/preview.html")
@@ -138,9 +185,9 @@ jobs:
           esac
 
       # Read by the "already sent" guard. Contains only the month, a timestamp and a Resend id.
-      - if: steps.mode.outputs.mode == 'send'
+      - if: env.MODE == 'send'
         uses: actions/upload-artifact@v4
         with:
-          name: monthly-report-sent-${{ steps.month.outputs.month }}
+          name: monthly-report-sent-${{ env.MONTH }}
           path: ${{ runner.temp }}/state/monthly_sales_report_sent.json
           retention-days: 90
