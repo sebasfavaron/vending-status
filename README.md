@@ -108,6 +108,9 @@ see (`POST https://ballbox.app/api/internal/machine-recipients`, by `machine_id`
 removing access in the admin is the only switch; `recipient_emails` in the config is no longer
 read. Ballbox's copy, with every machine, goes to `MONTHLY_REPORT_CC_EMAILS` (secret,
 comma-separated). With nobody having access, only Ballbox's copy goes out and the run fails.
+A person can turn the report off in Ballbox's Mi cuenta: the recipients endpoint lists them apart
+(`turnedOff`) and they get nothing. Every send, failure and turned-off person is reported to
+`POST https://ballbox.app/api/internal/email-log` and shows up in Ballbox's `/admin/emails`.
 
 | send mode | what happens |
 |---|---|

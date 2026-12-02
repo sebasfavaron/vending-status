@@ -25,7 +25,10 @@ DEFAULT_SECRET_ENV_PATHS = [
 ]
 RESEND_API_URL = "https://api.resend.com/emails"
 # Who gets the report: whoever has access to the machines in the Ballbox admin (ballbox lib/machine-recipients.ts).
-BALLBOX_RECIPIENTS_URL = (os.environ.get("BALLBOX_BASE_URL") or "https://ballbox.app").rstrip("/") + "/api/internal/machine-recipients"
+BALLBOX_BASE_URL = (os.environ.get("BALLBOX_BASE_URL") or "https://ballbox.app").rstrip("/")
+BALLBOX_RECIPIENTS_URL = BALLBOX_BASE_URL + "/api/internal/machine-recipients"
+# Every send (and every person who turned the report off) is logged in Ballbox's /admin/emails.
+BALLBOX_EMAIL_LOG_URL = BALLBOX_BASE_URL + "/api/internal/email-log"
 TIMEOUT = 30
 # The Pi keeps these logs on disk across months. GitHub Actions has no disk between runs, so
 # the workflow points this at a temp dir it fills from (and saves to) run artifacts.
@@ -735,24 +738,49 @@ def lessee_machine_ids(config: dict[str, Any]) -> list[str]:
             if normalize_text(row.get("machine_id")) and normalize_text(get_lessee(row)) == config["lessee"]]
 
 
-def fetch_machine_access(machine_ids: list[str]) -> dict[str, list[str]]:
-    """machine_id -> emails with access to it in the Ballbox admin. Never logged: this repo is public."""
+def ballbox_secret() -> str:
     secret = normalize_text(os.getenv("BALLBOX_MACHINE_DATA_SHARED_SECRET"))
     if not secret:
         raise SystemExit("missing BALLBOX_MACHINE_DATA_SHARED_SECRET (needed to read who has access to the machines)")
-    response = requests.post(BALLBOX_RECIPIENTS_URL, headers={"Authorization": f"Bearer {secret}"},
+    return secret
+
+
+def fetch_machine_access(machine_ids: list[str]) -> dict[str, dict[str, Any]]:
+    """machine_id -> {emails, turned_off, ballbox_id}. `emails` get the report; `turned_off` have access but
+    turned the monthly report off in Ballbox's Mi cuenta. Never logged: this repo is public."""
+    response = requests.post(BALLBOX_RECIPIENTS_URL, headers={"Authorization": f"Bearer {ballbox_secret()}"},
                              json={"externalMachineIds": machine_ids}, timeout=TIMEOUT)
     response.raise_for_status()
-    return {row["externalMachineId"]: [normalize_text(e).lower() for e in row.get("emails") or [] if normalize_text(e)]
+    clean = lambda values: [normalize_text(e).lower() for e in values or [] if normalize_text(e)]
+    return {row["externalMachineId"]: {"emails": clean(row.get("emails")), "turned_off": clean(row.get("turnedOff")),
+                                       "ballbox_id": row.get("machineId") or row["externalMachineId"]}
             for row in response.json().get("machines") or []}
 
 
-def recipient_groups(access: dict[str, list[str]]) -> list[tuple[tuple[str, ...], list[str]]]:
-    """Each person gets the report of exactly the machines they can see: people with the same machines share a render."""
+def report_to_ballbox_log(entries: list[dict[str, Any]]) -> None:
+    """Best effort: a log failure never retries or undoes an email that went out."""
+    if not entries:
+        return
+    try:
+        for start in range(0, len(entries), 200):
+            response = requests.post(BALLBOX_EMAIL_LOG_URL, headers={"Authorization": f"Bearer {ballbox_secret()}"},
+                                     json={"kind": "monthly_report", "entries": entries[start:start + 200]}, timeout=TIMEOUT)
+            response.raise_for_status()
+    except Exception as exc:
+        print(f"could not log the sends in Ballbox: {type(exc).__name__}", file=sys.stderr)
+
+
+def machines_by_email(access: dict[str, dict[str, Any]], field: str = "emails") -> dict[str, set[str]]:
     machines_of = defaultdict(set)
-    for machine_id, emails in access.items():
-        for email in emails:
+    for machine_id, row in access.items():
+        for email in row.get(field) or []:
             machines_of[email].add(machine_id)
+    return machines_of
+
+
+def recipient_groups(access: dict[str, dict[str, Any]]) -> list[tuple[tuple[str, ...], list[str]]]:
+    """Each person gets the report of exactly the machines they can see: people with the same machines share a render."""
+    machines_of = machines_by_email(access)
     groups = defaultdict(list)
     for email, machine_ids in machines_of.items():
         groups[tuple(sorted(machine_ids))].append(email)
@@ -818,7 +846,8 @@ def main() -> int:
         # Counts only: addresses never reach stdout.
         "recipient_count": sum(len(emails) for _, emails in groups) if can_ask else None,
         "recipient_groups": len(groups) if can_ask else None,
-        "machines_without_access": sum(1 for machine_id in machine_ids if not access.get(machine_id)) if can_ask else None,
+        "machines_without_access": sum(1 for machine_id in machine_ids if not (access.get(machine_id) or {}).get("emails")) if can_ask else None,
+        "turned_off_count": len(machines_by_email(access, "turned_off")) if can_ask else None,
     }
 
     if args.dry_run:
@@ -842,26 +871,34 @@ def main() -> int:
     sender = {"sender_name": config["sender_name"], "sender_email": config["sender_email"], "reply_to": config["reply_to"]}
     # One email per person: nobody sees another recipient's address. The Idempotency-Key makes a same-day rerun
     # after a partial failure send only to the ones still missing.
-    sent, failed, resend_ids = 0, 0, []
+    sent, failed, resend_ids, log = 0, 0, [], []
+    ballbox_ids = lambda ids: sorted((access.get(i) or {}).get("ballbox_id") or i for i in ids)
 
-    def send(to: str, rendered: dict[str, Any], key: str) -> None:
+    def send(to: str, rendered: dict[str, Any], key: str, ids: list[str]) -> None:
         nonlocal sent, failed
+        entry = {"recipient": to, "subject": subject, "machineIds": ballbox_ids(ids)}
         try:
             result = send_resend_email(api_key, **sender, recipients=[to], subject=subject, text_body=rendered["text"],
                                        html_body=rendered["html"], idempotency_key=f"monthly/{config['lessee']}/{month}/{key}/{to}")
-            resend_ids.append(result.get("id") if isinstance(result, dict) else None)
+            resend_id = result.get("id") if isinstance(result, dict) else None
+            resend_ids.append(resend_id)
             sent += 1
+            log.append({**entry, "status": "sent", "resendId": resend_id})
         except Exception as exc:
             failed += 1
             print(f"send failed for one recipient: {type(exc).__name__}", file=sys.stderr)
+            log.append({**entry, "status": "failed", "error": f"{type(exc).__name__}: {exc}"[:500]})
 
     # Ballbox's copy: every machine of the lessee.
     for to in config["cc_emails"]:
-        send(to, full, "ballbox")
+        send(to, full, "ballbox", machine_ids)
     for group_machines, emails in groups:
         rendered = render_report(config, month, set(group_machines))
         for to in emails:
-            send(to, rendered, "access")
+            send(to, rendered, "access", list(group_machines))
+    for to, ids in machines_by_email(access, "turned_off").items():
+        log.append({"recipient": to, "subject": "Reporte mensual (apagado por la persona)", "machineIds": ballbox_ids(ids), "status": "off"})
+    report_to_ballbox_log(log)
 
     status = "sent" if sent and not failed and groups else ("no_recipients" if not groups else "partial" if sent else "failed")
     if status == "sent":

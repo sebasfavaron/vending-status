@@ -4,7 +4,8 @@
 # One job, no review step (Sebas, 2026-12-01): fetches Beetwallet, renders the report and emails it.
 # Recipients come from the Ballbox admin, not from this repo: whoever has access to each machine gets
 # the report of the machines they can see (POST ballbox.app/api/internal/machine-recipients, secret
-# BALLBOX_MACHINE_DATA_SHARED_SECRET). Ballbox's copy, with every machine, goes to MONTHLY_REPORT_CC_EMAILS.
+# BALLBOX_MACHINE_DATA_SHARED_SECRET), except who turned it off in Ballbox's Mi cuenta. Ballbox's copy, with every
+# machine, goes to MONTHLY_REPORT_CC_EMAILS. Every send is logged in Ballbox's /admin/emails.
 #
 # Send mode: workflow_dispatch input `send_mode`; the cron always sends.
 #   render - build the report only, no email (checks secrets and data)
@@ -129,7 +130,7 @@ jobs:
           [[ "$MODE" == render ]] && args+=(--dry-run)
           [[ "$FORCE" == true ]] && args+=(--force)
           python3 scripts/send_monthly_sales_report.py "${args[@]}" > "$RUNNER_TEMP/send.json" || true
-          jq -r '"status=\(.status) month=\(.month) machines=\(.machine_count) with_access=\(.recipient_count) groups=\(.recipient_groups) machines_without_access=\(.machines_without_access) sent=\(.sent // "-") failed=\(.failed // "-")"' "$RUNNER_TEMP/send.json"
+          jq -r '"status=\(.status) month=\(.month) machines=\(.machine_count) with_access=\(.recipient_count) groups=\(.recipient_groups) machines_without_access=\(.machines_without_access) turned_off=\(.turned_off_count) sent=\(.sent // "-") failed=\(.failed // "-")"' "$RUNNER_TEMP/send.json"
           status="$(jq -r .status "$RUNNER_TEMP/send.json")"
           case "$MODE:$status" in
             render:preview_built|send:sent) ;;
