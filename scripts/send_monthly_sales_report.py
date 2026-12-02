@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 import subprocess
+import sys
 from collections import defaultdict
 from datetime import datetime, timezone
 from html import escape
@@ -23,6 +24,8 @@ DEFAULT_SECRET_ENV_PATHS = [
     ROOT / ".env",
 ]
 RESEND_API_URL = "https://api.resend.com/emails"
+# Who gets the report: whoever has access to the machines in the Ballbox admin (ballbox lib/machine-recipients.ts).
+BALLBOX_RECIPIENTS_URL = (os.environ.get("BALLBOX_BASE_URL") or "https://ballbox.app").rstrip("/") + "/api/internal/machine-recipients"
 TIMEOUT = 30
 # The Pi keeps these logs on disk across months. GitHub Actions has no disk between runs, so
 # the workflow points this at a temp dir it fills from (and saves to) run artifacts.
@@ -145,8 +148,8 @@ def load_config(path: Path) -> dict[str, Any]:
         "sender_name": normalize_text(config.get("sender_name") or "Ballbox"),
         "sender_email": normalize_text(config.get("sender_email") or "communications@ballbox.app"),
         "reply_to": normalize_text(config.get("reply_to") or ""),
-        "recipient_emails": [normalize_text(item) for item in config.get("recipient_emails") or [] if normalize_text(item)],
-        # Ballbox's own copy. MONTHLY_REPORT_CC_EMAILS (comma-separated) adds to the config's list,
+        # Ballbox's own copy, with every machine. Clients come from the Ballbox admin, not from here.
+        # MONTHLY_REPORT_CC_EMAILS (comma-separated) adds to the config's list,
         # so the workflow can set it from a secret without rebuilding the config tarball.
         "cc_emails": list(dict.fromkeys(
             normalize_text(item)
@@ -224,9 +227,9 @@ def resolve_operation_fields(op: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def classify_sales(config: dict[str, Any], month: str) -> dict[str, Any]:
+def classify_sales(config: dict[str, Any], month: str, machine_ids: set[str] | None = None) -> dict[str, Any]:
     mapping_config = load_json(config["mapping_path"], {}) or {}
-    machines_meta = load_json(config["machines_path"], []) or []
+    machines_meta = only_machines(load_json(config["machines_path"], []) or [], machine_ids)
     operations_payload = load_json(config["operations_path"], {}) or {}
     operations = operations_payload.get("operations") or []
     by_machine_id, by_station_id = build_machine_maps(machines_meta)
@@ -673,7 +676,7 @@ def build_html_body(report: dict[str, Any], machine_report: dict[str, Any], less
 """.strip()
 
 
-def send_resend_email(api_key: str, *, sender_name: str, sender_email: str, reply_to: str, recipients: list[str], subject: str, text_body: str, html_body: str, cc: list[str] | None = None) -> dict[str, Any]:
+def send_resend_email(api_key: str, *, sender_name: str, sender_email: str, reply_to: str, recipients: list[str], subject: str, text_body: str, html_body: str, cc: list[str] | None = None, idempotency_key: str | None = None) -> dict[str, Any]:
     payload = {
         "from": f"{sender_name} <{sender_email}>",
         "to": recipients,
@@ -690,6 +693,7 @@ def send_resend_email(api_key: str, *, sender_name: str, sender_email: str, repl
         headers={
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
+            **({"Idempotency-Key": idempotency_key[:256]} if idempotency_key else {}),
         },
         json=payload,
         timeout=TIMEOUT,
@@ -718,11 +722,67 @@ def record_month_log(path: Path, month: str, entry: dict[str, Any]) -> None:
     path.write_text(json.dumps(log, ensure_ascii=False, indent=2) + "\n")
 
 
+def only_machines(machines_meta: list[dict[str, Any]], machine_ids: set[str] | None) -> list[dict[str, Any]]:
+    """The report filters by machines_meta: a machine left out of it is left out of every figure."""
+    if machine_ids is None:
+        return machines_meta
+    return [row for row in machines_meta if normalize_text(row.get("machine_id")) in machine_ids]
+
+
+def lessee_machine_ids(config: dict[str, Any]) -> list[str]:
+    machines_meta = load_json(config["machines_path"], []) or []
+    return [normalize_text(row.get("machine_id")) for row in machines_meta
+            if normalize_text(row.get("machine_id")) and normalize_text(get_lessee(row)) == config["lessee"]]
+
+
+def fetch_machine_access(machine_ids: list[str]) -> dict[str, list[str]]:
+    """machine_id -> emails with access to it in the Ballbox admin. Never logged: this repo is public."""
+    secret = normalize_text(os.getenv("BALLBOX_MACHINE_DATA_SHARED_SECRET"))
+    if not secret:
+        raise SystemExit("missing BALLBOX_MACHINE_DATA_SHARED_SECRET (needed to read who has access to the machines)")
+    response = requests.post(BALLBOX_RECIPIENTS_URL, headers={"Authorization": f"Bearer {secret}"},
+                             json={"externalMachineIds": machine_ids}, timeout=TIMEOUT)
+    response.raise_for_status()
+    return {row["externalMachineId"]: [normalize_text(e).lower() for e in row.get("emails") or [] if normalize_text(e)]
+            for row in response.json().get("machines") or []}
+
+
+def recipient_groups(access: dict[str, list[str]]) -> list[tuple[tuple[str, ...], list[str]]]:
+    """Each person gets the report of exactly the machines they can see: people with the same machines share a render."""
+    machines_of = defaultdict(set)
+    for machine_id, emails in access.items():
+        for email in emails:
+            machines_of[email].add(machine_id)
+    groups = defaultdict(list)
+    for email, machine_ids in machines_of.items():
+        groups[tuple(sorted(machine_ids))].append(email)
+    return sorted((machines, sorted(emails)) for machines, emails in groups.items())
+
+
+def render_report(config: dict[str, Any], month: str, machine_ids: set[str] | None = None) -> dict[str, Any]:
+    report = classify_sales(config, month, machine_ids)
+    machine_report = collect_sales_report(
+        operations_payload=load_json(config["operations_path"], {}) or {},
+        inventory_payload=load_json(config["inventory_path"], {}) or {},
+        mapping_payload=load_json(config["mapping_path"], {}) or {},
+        machines_meta=only_machines(load_json(config["machines_path"], []) or [], machine_ids),
+        target_lessee=config["lessee"],
+        month_key=month,
+    )
+    return {
+        "report": report,
+        "machine_count": len(machine_report["machine_sections"]),
+        "text": build_text_body(report, config["lessee_label"]),
+        "preview_html": build_html_body(report, machine_report, config["lessee_label"], config["logo_url"], interactive=False, dark_mode_css=True),
+        "html": build_html_body(report, machine_report, config["lessee_label"], config["logo_url"], interactive=False, dark_mode_css=False),
+    }
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Send the Adidas monthly sales report to the client, with Ballbox in cc. No review step since 2026-12-01.")
+    parser = argparse.ArgumentParser(description="Send the monthly sales report to whoever has access to the lessee's machines in Ballbox, plus Ballbox's copy. No review step since 2026-12-01.")
     parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH))
     parser.add_argument("--month", help="YYYY-MM")
-    parser.add_argument("--dry-run", action="store_true", help="Build the preview only, no email, no state changes")
+    parser.add_argument("--dry-run", action="store_true", help="Build the preview and count recipients, no email, no state changes")
     parser.add_argument("--write-json", help="Write report JSON to path")
     parser.add_argument("--preview-path", help="Write HTML preview to this path")
     parser.add_argument("--force", action="store_true", help="Bypass the already-sent guard")
@@ -732,20 +792,8 @@ def main() -> int:
     if args.preview_path:
         config["preview_path"] = Path(args.preview_path)
     month = normalize_text(args.month) or config["default_month"]
-    report = classify_sales(config, month)
-
-    operations_payload = load_json(config["operations_path"], {}) or {}
-    inventory_payload = load_json(config["inventory_path"], {}) or {}
-    mapping_payload = load_json(config["mapping_path"], {}) or {}
-    machines_meta = load_json(config["machines_path"], []) or []
-    machine_report = collect_sales_report(
-        operations_payload=operations_payload,
-        inventory_payload=inventory_payload,
-        mapping_payload=mapping_payload,
-        machines_meta=machines_meta,
-        target_lessee=config["lessee"],
-        month_key=month,
-    )
+    full = render_report(config, month)
+    report = full["report"]
 
     if args.write_json:
         out = Path(args.write_json)
@@ -753,18 +801,24 @@ def main() -> int:
         out.write_text(json.dumps(json_safe(report), ensure_ascii=False, indent=2) + "\n")
 
     subject = build_subject(config["subject_prefix"], config["lessee_label"], month)
-    text_body = build_text_body(report, config["lessee_label"])
-    preview_html = build_html_body(report, machine_report, config["lessee_label"], config["logo_url"], interactive=False, dark_mode_css=True)
-    html_body = build_html_body(report, machine_report, config["lessee_label"], config["logo_url"], interactive=False, dark_mode_css=False)
-    write_text(config["preview_path"], preview_html)
+    write_text(config["preview_path"], full["preview_html"])
 
+    machine_ids = lessee_machine_ids(config)
+    # A dry run without the Ballbox secret still checks the render; it just cannot count recipients.
+    can_ask = bool(normalize_text(os.getenv("BALLBOX_MACHINE_DATA_SHARED_SECRET"))) or not args.dry_run
+    access = fetch_machine_access(machine_ids) if machine_ids and can_ask else {}
+    groups = recipient_groups(access)
     summary = {
         "status": "preview_built" if args.dry_run else ("disabled" if not config["enabled"] else "ready"),
         "month": month,
         "subject": subject,
         "preview_path": str(config["preview_path"]),
         "totals": report["totals"],
-        "machine_count": len(machine_report["machine_sections"]),
+        "machine_count": full["machine_count"],
+        # Counts only: addresses never reach stdout.
+        "recipient_count": sum(len(emails) for _, emails in groups) if can_ask else None,
+        "recipient_groups": len(groups) if can_ask else None,
+        "machines_without_access": sum(1 for machine_id in machine_ids if not access.get(machine_id)) if can_ask else None,
     }
 
     if args.dry_run:
@@ -782,34 +836,43 @@ def main() -> int:
     already_sent = load_month_log(SENT_LOG_PATH).get(month)
     if already_sent and not args.force:
         print(json.dumps(json_safe({**summary, "status": "skipped_already_sent", "previously_sent": already_sent}), ensure_ascii=False, indent=2))
-        send_telegram(f"⏭️ Reporte mensual Adidas {month} ya se había enviado al cliente el {already_sent.get('sent_at', '?')}, se omite (usar --force para reenviar).")
+        send_telegram(f"⏭️ Reporte mensual {config['lessee_label']} {month} ya se había enviado el {already_sent.get('sent_at', '?')}, se omite (usar --force para reenviar).")
         return 0
 
-    try:
-        send_result = send_resend_email(
-            api_key,
-            sender_name=config["sender_name"],
-            sender_email=config["sender_email"],
-            reply_to=config["reply_to"],
-            recipients=config["recipient_emails"],
-            subject=subject,
-            text_body=text_body,
-            html_body=html_body,
-            cc=config["cc_emails"] or None,
-        )
-    except Exception as exc:
-        send_telegram(f"❌ Reporte mensual Adidas {month} FALLÓ al enviar AL CLIENTE: {exc}")
-        raise
-    resend_id = send_result.get("id") if isinstance(send_result, dict) else None
-    record_month_log(SENT_LOG_PATH, month, {"sent_at": now_iso(), "resend_id": resend_id})
-    print(json.dumps(json_safe({**summary, "status": "sent", "send_result": send_result}), ensure_ascii=False, indent=2))
+    sender = {"sender_name": config["sender_name"], "sender_email": config["sender_email"], "reply_to": config["reply_to"]}
+    # One email per person: nobody sees another recipient's address. The Idempotency-Key makes a same-day rerun
+    # after a partial failure send only to the ones still missing.
+    sent, failed, resend_ids = 0, 0, []
+
+    def send(to: str, rendered: dict[str, Any], key: str) -> None:
+        nonlocal sent, failed
+        try:
+            result = send_resend_email(api_key, **sender, recipients=[to], subject=subject, text_body=rendered["text"],
+                                       html_body=rendered["html"], idempotency_key=f"monthly/{config['lessee']}/{month}/{key}/{to}")
+            resend_ids.append(result.get("id") if isinstance(result, dict) else None)
+            sent += 1
+        except Exception as exc:
+            failed += 1
+            print(f"send failed for one recipient: {type(exc).__name__}", file=sys.stderr)
+
+    # Ballbox's copy: every machine of the lessee.
+    for to in config["cc_emails"]:
+        send(to, full, "ballbox")
+    for group_machines, emails in groups:
+        rendered = render_report(config, month, set(group_machines))
+        for to in emails:
+            send(to, rendered, "access")
+
+    status = "sent" if sent and not failed and groups else ("no_recipients" if not groups else "partial" if sent else "failed")
+    if status == "sent":
+        record_month_log(SENT_LOG_PATH, month, {"sent_at": now_iso(), "resend_ids": resend_ids, "recipient_count": summary["recipient_count"]})
+    print(json.dumps(json_safe({**summary, "status": status, "sent": sent, "failed": failed}), ensure_ascii=False, indent=2))
     totals = report["totals"]
-    cc_note = f" (cc: {', '.join(config['cc_emails'])})" if config["cc_emails"] else ""
     send_telegram(
-        f"📧 Reporte mensual Adidas {month} enviado AL CLIENTE ({', '.join(config['recipient_emails'])}){cc_note}\n"
+        f"📧 Reporte mensual {config['lessee_label']} {month}: {status}, {sent} enviados, {failed} fallidos, {summary['recipient_count']} con acceso\n"
         f"Ventas: {totals.get('ventas')} · Monto: ${money(totals.get('monto_total', 0))} · Anomalías: {totals.get('anomaly_count')}"
     )
-    return 0
+    return 0 if status == "sent" else 1
 
 
 if __name__ == "__main__":

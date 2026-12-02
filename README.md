@@ -102,18 +102,22 @@ Beetwallet amount anomaly warning:
 `.github/workflows/monthly-sales-report.yml` sends the Adidas monthly report on the 1st at
 07:00 Buenos Aires (it replaces `ballbox-monthly-sales-report.timer` on the Pi).
 
-No review step since 2026-12-01: the cron sends straight to `recipient_emails`, with
-`MONTHLY_REPORT_CC_EMAILS` (secret, comma-separated) in cc so Ballbox keeps a copy.
+No review step since 2026-12-01. Recipients come from the Ballbox admin, never from this repo:
+whoever has access to a machine of the lessee gets the report of exactly the machines they can
+see (`POST https://ballbox.app/api/internal/machine-recipients`, by `machine_id`). Giving or
+removing access in the admin is the only switch; `recipient_emails` in the config is no longer
+read. Ballbox's copy, with every machine, goes to `MONTHLY_REPORT_CC_EMAILS` (secret,
+comma-separated). With nobody having access, only Ballbox's copy goes out and the run fails.
 
 | send mode | what happens |
 |---|---|
 | `render` | fetch Beetwallet, build the report, no email |
-| `send` (default, and the cron) | render + send to the client, Ballbox in cc |
+| `send` (default, and the cron) | render + one email per person with access, and Ballbox's copy |
 
 It refuses a month before 2026-11 (sent from the Pi) and a month that already has a
 `monthly-report-sent-YYYY-MM` artifact, unless `force` is set.
 
-Secrets: `BEET_USERNAME`, `BEET_PASSWORD`, `RESEND_API_KEY`, `MONTHLY_REPORT_CC_EMAILS`, and `MONTHLY_REPORT_CONFIG_TGZ_B64`,
+Secrets: `BEET_USERNAME`, `BEET_PASSWORD`, `RESEND_API_KEY`, `BALLBOX_MACHINE_DATA_SHARED_SECRET`, `MONTHLY_REPORT_CC_EMAILS`, and `MONTHLY_REPORT_CONFIG_TGZ_B64`,
 a base64 tarball of `config/monthly_sales_report.json`, `config/adidas_slot_products.json` and
 `config/machines_metadata.json`. Rebuild it whenever one of those changes:
 
