@@ -1,9 +1,10 @@
-"""Who send_monthly_sales_report.py emails, and when it refuses.
+"""Who send_monthly_sales_report.py emails, what each one sees, and when it refuses.
 
-Fixtures are fake (no real addresses or sales). Resend is mocked; nothing leaves the machine.
+Recipients come from the Ballbox admin (whoever has access to each machine). Fixtures are fake
+(no real addresses or sales). Ballbox and Resend are mocked; nothing leaves the machine.
 
 Run with:
-    python3 -m unittest tests/test_monthly_sales_report.py -v
+    python3 tests/test_monthly_sales_report.py -v
 """
 import json
 import os
@@ -21,21 +22,28 @@ if str(SCRIPTS_DIR) not in sys.path:
 TMP = tempfile.TemporaryDirectory()
 os.environ["MONTHLY_REPORT_STATE_DIR"] = str(Path(TMP.name) / "state")
 os.environ["RESEND_API_KEY"] = "test-key"
+os.environ["BALLBOX_MACHINE_DATA_SHARED_SECRET"] = "test-secret"
 
 import send_monthly_sales_report as report  # noqa: E402
 
-CLIENT = ["client@example.com"]
 CC = ["ballbox@example.com"]
+ACCESS = {"m1": ["ana@club.example", "noe@lessee.example"], "m2": ["noe@lessee.example"], "m3": ["other@else.example"]}
 
 
 def write_fixtures(base: Path) -> Path:
     (base / "data").mkdir(parents=True, exist_ok=True)
-    (base / "data" / "ops.json").write_text(json.dumps({"operations": []}))
+    ops = [{"_id": f"op{i}", "monto": 1000, "fecha": "2026-10-05T15:00:00Z", "estacion": {"_id": station, "nombre": station},
+            "venta": {"seleccion": "1"}} for i, station in enumerate(["s1", "s2", "s3"])]
+    (base / "data" / "ops.json").write_text(json.dumps({"operations": ops}))
     (base / "mapping.json").write_text(json.dumps({"machines": {}}))
-    (base / "machines.json").write_text(json.dumps([]))
+    (base / "machines.json").write_text(json.dumps([
+        {"machine_id": "m1", "station_id": "s1", "label": "MaquinaUno", "lessee": "adidas"},
+        {"machine_id": "m2", "station_id": "s2", "label": "MaquinaDos", "lessee": "adidas"},
+        {"machine_id": "m3", "station_id": "s3", "label": "MaquinaOtra", "lessee": "otro"},
+    ]))
     config = {
         "enabled": True,
-        "recipient_emails": CLIENT,
+        "lessee": "adidas",
         "client_send_cc_emails": CC,
         "operations_path": str(base / "data" / "ops.json"),
         "inventory_path": str(base / "missing-inventory.json"),
@@ -53,45 +61,67 @@ class MonthlySalesReportRecipients(unittest.TestCase):
         self.base = Path(tempfile.mkdtemp(dir=TMP.name))
         self.config = write_fixtures(self.base)
         report.SENT_LOG_PATH.unlink(missing_ok=True)
+        self.access = ACCESS
 
     def run_main(self, *extra):
         argv = ["send_monthly_sales_report.py", "--config", str(self.config), "--month", "2026-10", *extra]
+        asked = []
+
+        def post(url, **kwargs):
+            response = mock.Mock()
+            if url == report.BALLBOX_RECIPIENTS_URL:
+                ids = kwargs["json"]["externalMachineIds"]
+                asked.append(ids)
+                response.json.return_value = {"ok": True, "machines": [{"externalMachineId": i, "emails": self.access.get(i, [])} for i in ids]}
+            else:
+                response.json.return_value = {"id": "resend-test-id"}
+            return response
+
         with mock.patch.object(sys, "argv", argv), \
              mock.patch.object(report, "send_telegram"), \
-             mock.patch.object(report.requests, "post") as post, \
+             mock.patch.object(report.requests, "post", side_effect=post) as posted, \
              mock.patch("builtins.print"):
-            post.return_value.json.return_value = {"id": "resend-test-id"}
             try:
                 code = report.main()
             except SystemExit as exc:
                 code = exc.code
-        return code, [(call.kwargs["json"]["to"], call.kwargs["json"].get("cc")) for call in post.call_args_list]
+        emails = {call.kwargs["json"]["to"][0]: call.kwargs["json"]["html"] for call in posted.call_args_list if call.args[0] == report.RESEND_API_URL}
+        return code, emails, asked
 
     def test_dry_run_sends_nothing(self):
-        code, sent_to = self.run_main("--dry-run")
+        code, emails, asked = self.run_main("--dry-run")
         self.assertEqual(code, 0)
-        self.assertEqual(sent_to, [])
+        self.assertEqual(emails, {})
+        self.assertEqual(asked, [["m1", "m2"]])
 
-    def test_sends_to_the_client_with_ballbox_in_cc(self):
-        code, sent_to = self.run_main()
+    def test_each_person_gets_only_the_machines_they_can_see(self):
+        code, emails, asked = self.run_main()
         self.assertEqual(code, 0)
-        self.assertEqual(sent_to, [(CLIENT, CC)])
+        self.assertEqual(asked, [["m1", "m2"]])  # only the lessee's machines
+        self.assertEqual(sorted(emails), sorted(["ballbox@example.com", "ana@club.example", "noe@lessee.example"]))
+        self.assertIn("MaquinaUno", emails["ana@club.example"])
+        self.assertNotIn("MaquinaDos", emails["ana@club.example"])
+        for to in ("noe@lessee.example", "ballbox@example.com"):
+            self.assertIn("MaquinaUno", emails[to])
+            self.assertIn("MaquinaDos", emails[to])
+        self.assertNotIn("MaquinaOtra", "".join(emails.values()))
         self.assertTrue(report.SENT_LOG_PATH.exists())
 
-    def test_cc_env_adds_to_the_config_list(self):
-        with mock.patch.dict(os.environ, {"MONTHLY_REPORT_CC_EMAILS": "extra@example.com, ballbox@example.com"}):
-            code, sent_to = self.run_main()
-        self.assertEqual(code, 0)
-        self.assertEqual(sent_to, [(CLIENT, [*CC, "extra@example.com"])])
+    def test_nobody_with_access_sends_ballbox_copy_and_fails(self):
+        self.access = {}
+        code, emails, _ = self.run_main()
+        self.assertNotEqual(code, 0)
+        self.assertEqual(list(emails), ["ballbox@example.com"])
+        self.assertFalse(report.SENT_LOG_PATH.exists())
 
     def test_not_twice_unless_forced(self):
         self.run_main()
-        code, sent_to = self.run_main()
+        code, emails, _ = self.run_main()
+        self.assertEqual((code, emails), (0, {}))
+        code, emails, _ = self.run_main("--force")
         self.assertEqual(code, 0)
-        self.assertEqual(sent_to, [])
-        code, sent_to = self.run_main("--force")
-        self.assertEqual(code, 0)
-        self.assertEqual(sent_to, [(CLIENT, CC)])
+        self.assertEqual(len(emails), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

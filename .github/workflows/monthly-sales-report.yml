@@ -1,12 +1,14 @@
 # Adidas monthly sales report. Replaces ballbox-monthly-sales-report.timer on the Pi
 # (pi-config systemd/user/), which ran scripts/run_monthly_sales_report.sh on the 1st at 07:00 ART.
 #
-# One job, no review step (Sebas, 2026-12-01): fetches Beetwallet, renders the report and emails
-# it to the client (recipient_emails), with Ballbox in cc (secret MONTHLY_REPORT_CC_EMAILS).
+# One job, no review step (Sebas, 2026-12-01): fetches Beetwallet, renders the report and emails it.
+# Recipients come from the Ballbox admin, not from this repo: whoever has access to each machine gets
+# the report of the machines they can see (POST ballbox.app/api/internal/machine-recipients, secret
+# BALLBOX_MACHINE_DATA_SHARED_SECRET). Ballbox's copy, with every machine, goes to MONTHLY_REPORT_CC_EMAILS.
 #
 # Send mode: workflow_dispatch input `send_mode`; the cron always sends.
 #   render - build the report only, no email (checks secrets and data)
-#   send   - render + send to the client
+#   send   - render + send to everyone with access, and Ballbox's copy
 #
 # Guards: refuses a month sent from the Pi (before FIRST_ACTIONS_MONTH) and a month that already
 # has a monthly-report-sent-YYYY-MM artifact, unless `force` is set.
@@ -113,9 +115,10 @@ jobs:
           BEET_PASSWORD: ${{ secrets.BEET_PASSWORD }}
         run: python3 scripts/fetch_beetwallet_operations.py > /dev/null
 
-      - name: Render and send to the client
+      - name: Render and send
         env:
           RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          BALLBOX_MACHINE_DATA_SHARED_SECRET: ${{ secrets.BALLBOX_MACHINE_DATA_SHARED_SECRET }}
           MONTHLY_REPORT_CC_EMAILS: ${{ secrets.MONTHLY_REPORT_CC_EMAILS }}
           MONTHLY_REPORT_STATE_DIR: ${{ runner.temp }}/state
           MONTH: ${{ steps.month.outputs.month }}
@@ -125,8 +128,8 @@ jobs:
           args=(--month "$MONTH" --preview-path "$RUNNER_TEMP/preview.html")
           [[ "$MODE" == render ]] && args+=(--dry-run)
           [[ "$FORCE" == true ]] && args+=(--force)
-          python3 scripts/send_monthly_sales_report.py "${args[@]}" > "$RUNNER_TEMP/send.json"
-          jq -r '"status=\(.status) month=\(.month) machines=\(.machine_count) resend_id=\(.send_result.id // "-")"' "$RUNNER_TEMP/send.json"
+          python3 scripts/send_monthly_sales_report.py "${args[@]}" > "$RUNNER_TEMP/send.json" || true
+          jq -r '"status=\(.status) month=\(.month) machines=\(.machine_count) with_access=\(.recipient_count) groups=\(.recipient_groups) machines_without_access=\(.machines_without_access) sent=\(.sent // "-") failed=\(.failed // "-")"' "$RUNNER_TEMP/send.json"
           status="$(jq -r .status "$RUNNER_TEMP/send.json")"
           case "$MODE:$status" in
             render:preview_built|send:sent) ;;
