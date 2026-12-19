@@ -337,9 +337,13 @@ def collect_sales_report(*, operations_payload: dict, inventory_payload: dict, m
             continue
         slot = normalize_slot(pick_slot(op))
         amount = pick_amount(op)
-        if (slot, amount) in ignored_sales.get(machine_id, set()):
+        if op.get("source") == "ballbox":
+            # Ballbox's own app (send_monthly_sales_report via ballbox_sales.py): named by Ballbox, its own slot numbers.
+            product_name = normalize_text(op.get("producto")) or f"Slot {slot or 'unknown'}"
+        elif (slot, amount) in ignored_sales.get(machine_id, set()):
             continue
-        product_name = product_index.get((machine_id, slot)) or f"Slot {slot or 'unknown'}"
+        else:
+            product_name = product_index.get((machine_id, slot)) or f"Slot {slot or 'unknown'}"
         day = when.date().isoformat()
         by_machine_day_product[(machine_id, day, product_name)]["amount"] += amount
         by_machine_day_product[(machine_id, day, product_name)]["sales"] += 1

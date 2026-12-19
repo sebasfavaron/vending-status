@@ -5,6 +5,22 @@ Sebas's global task system (`/home/sebas/work/tasks/`), not here. This file is a
 record the T-034 change per that task's own requirement to keep both touched repos' plan docs
 current — see `README.md` for the repo's actual day-to-day documentation entry point.
 
+## Monthly report reads ballbox.app (2026-12-19, BallBoxVending I8)
+
+- The Adidas monthly report read sales from Beetwallet (`data/beetwallet_operations.json`), which is
+  no longer used: Sheraton sells with Ballbox's own app since 2026-11-19 and Unicenter since
+  December, so the November report went out without those sales.
+- Now `scripts/ballbox_sales.py` asks `POST ballbox.app/api/internal/machine-sales` (ballbox PR #294)
+  for the Argentina month: both payment paths, counted as in the admin, each sale with the club it was
+  made at. Only the lessee's club counts (`ballbox_clubs`, default `Lasaigues`). Same email layout.
+- No email without that answer; in Actions a read-only check runs before the attempt marker. The
+  workflow no longer fetches Beetwallet. Detail: `README.md` -> "Monthly report in Actions".
+- Test purchases of our own app (product named with `prueba`/`fake`/`test`: "Prueba Ballbox",
+  "Tubo de pelotas FAKE") are left out of the report and only counted; Beetwallet tests stay in
+  `ignored_sales`.
+- Depends on the ballbox endpoint being deployed; before that a run fails with `no_sales_data`
+  and sends nothing.
+
 ## T-034 — Ballbox machine-data export
 
 - Added `scripts/export_ballbox_import.py`: builds a JSON payload from this repo's existing

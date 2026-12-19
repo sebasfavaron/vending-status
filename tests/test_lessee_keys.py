@@ -116,7 +116,7 @@ class MonthlyReportDryRun(unittest.TestCase):
 
     def run_dry(self, key: str, label_key: str) -> dict:
         base = Path(tempfile.mkdtemp(dir=TMP.name))
-        (base / "ops.json").write_text(json.dumps({"operations": []}))
+        (base / "sales.json").write_text(json.dumps({"ok": True, "month": "2026-10", "machines": []}))
         (base / "mapping.json").write_text(json.dumps({"machines": {}}))
         (base / "machines.json").write_text(json.dumps(machines(key)))
         config = base / "config.json"
@@ -124,15 +124,15 @@ class MonthlyReportDryRun(unittest.TestCase):
             "enabled": True,
             key: "adidas",
             label_key: "Adidas",
-            "operations_path": str(base / "ops.json"),
             "inventory_path": str(base / "missing-inventory.json"),
             "mapping_path": str(base / "mapping.json"),
             "machines_path": str(base / "machines.json"),
             "preview_path": str(base / "preview.html"),
         }))
-        argv = ["send_monthly_sales_report.py", "--config", str(config), "--month", "2026-10", "--dry-run"]
+        argv = ["send_monthly_sales_report.py", "--config", str(config), "--month", "2026-10", "--dry-run", "--sales-json", str(base / "sales.json")]
         out = io.StringIO()
-        with mock.patch.object(sys, "argv", argv), mock.patch.object(monthly, "send_telegram"), redirect_stdout(out):
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(monthly, "send_telegram"), redirect_stdout(out), \
+             mock.patch.dict(os.environ, {"BALLBOX_MACHINE_DATA_SHARED_SECRET": ""}):
             self.assertEqual(monthly.main(), 0)
         return json.loads(out.getvalue())
 

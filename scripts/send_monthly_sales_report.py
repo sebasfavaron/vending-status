@@ -12,6 +12,7 @@ from typing import Any
 
 import requests
 
+import ballbox_sales
 from lessee import get_lessee, get_lessee_label
 from send_sales_report_email import build_segment_html, collect_sales_report
 
@@ -29,6 +30,8 @@ BALLBOX_BASE_URL = (os.environ.get("BALLBOX_BASE_URL") or "https://ballbox.app")
 BALLBOX_RECIPIENTS_URL = BALLBOX_BASE_URL + "/api/internal/machine-recipients"
 # Every send (and every person who turned the report off) is logged in Ballbox's /admin/emails.
 BALLBOX_EMAIL_LOG_URL = BALLBOX_BASE_URL + "/api/internal/email-log"
+# The month's sales of both payment paths, counted as in the admin (ballbox lib/machine-monthly-sales.ts).
+BALLBOX_SALES_URL = BALLBOX_BASE_URL + "/api/internal/machine-sales"
 # Ballbox's Mi cuenta, where a recipient turns this report off. Every email says so at the bottom.
 PREFERENCES_URL = BALLBOX_BASE_URL + "/mis-maquinas/cuenta"
 TIMEOUT = 30
@@ -56,6 +59,7 @@ PRICE_STATUS_LABELS = {
     "differs_from_expected": "precio distinto al esperado",
     "expected_price_pending": "precio pendiente de validar",
     "unclassified": "sin clasificar",
+    "catalog_price": "precio del catálogo de Ballbox",
 }
 
 
@@ -117,10 +121,11 @@ def json_safe(value: Any) -> Any:
 
 
 def month_bounds(month: str) -> tuple[datetime, datetime]:
-    start = datetime.fromisoformat(f"{month}-01T00:00:00+00:00")
+    """The Argentina month (UTC-3), as Ballbox counts it."""
+    start = datetime.fromisoformat(f"{month}-01T00:00:00-03:00")
     year = start.year + (1 if start.month == 12 else 0)
     next_month = 1 if start.month == 12 else start.month + 1
-    end = datetime.fromisoformat(f"{year:04d}-{next_month:02d}-01T00:00:00+00:00")
+    end = datetime.fromisoformat(f"{year:04d}-{next_month:02d}-01T00:00:00-03:00")
     return start, end
 
 
@@ -136,6 +141,7 @@ def parse_dt(value: Any) -> datetime | None:
 
 def load_config(path: Path) -> dict[str, Any]:
     config = load_json(path, {}) or {}
+    lessee = normalize_text(get_lessee(config) or "adidas")
 
     def resolve(value: Any, default: str | Path) -> Path:
         raw = normalize_text(value)
@@ -148,7 +154,10 @@ def load_config(path: Path) -> dict[str, Any]:
 
     return {
         "enabled": bool(config.get("enabled", False)),
-        "lessee": normalize_text(get_lessee(config) or "adidas"),
+        "lessee": lessee,
+        # Only what the machines sold at these Ballbox clubs (id or name) is the lessee's; empty keeps everything.
+        "ballbox_clubs": [normalize_text(c) for c in (config.get("ballbox_clubs") if config.get("ballbox_clubs") is not None
+                                                      else ballbox_sales.DEFAULT_LESSEE_CLUBS.get(lessee, [])) if normalize_text(c)],
         "lessee_label": normalize_text(get_lessee_label(config) or "Adidas"),
         "sender_name": normalize_text(config.get("sender_name") or "Ballbox"),
         "sender_email": normalize_text(config.get("sender_email") or "communications@ballbox.app"),
@@ -163,7 +172,6 @@ def load_config(path: Path) -> dict[str, Any]:
         )),
         "subject_prefix": normalize_text(config.get("subject_prefix") or "Ballbox"),
         "logo_url": normalize_text(config.get("logo_url") or ""),
-        "operations_path": resolve(config.get("operations_path"), "data/beetwallet_operations.json"),
         "inventory_path": resolve(config.get("inventory_path"), ROOT / "site" / "ballbox" / "data" / "inventory.json"),
         "mapping_path": resolve(config.get("mapping_path"), "config/adidas_slot_products.json"),
         "machines_path": resolve(config.get("machines_path"), "config/machines_metadata.json"),
@@ -232,10 +240,9 @@ def resolve_operation_fields(op: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def classify_sales(config: dict[str, Any], month: str, machine_ids: set[str] | None = None) -> dict[str, Any]:
+def classify_sales(config: dict[str, Any], month: str, operations_payload: dict[str, Any], machine_ids: set[str] | None = None) -> dict[str, Any]:
     mapping_config = load_json(config["mapping_path"], {}) or {}
-    machines_meta = only_machines(load_json(config["machines_path"], []) or [], machine_ids)
-    operations_payload = load_json(config["operations_path"], {}) or {}
+    machines_meta = ballbox_sales.with_station_keys(only_machines(load_json(config["machines_path"], []) or [], machine_ids))
     operations = operations_payload.get("operations") or []
     by_machine_id, by_station_id = build_machine_maps(machines_meta)
     ignored_index = build_ignored_index(mapping_config, by_machine_id)
@@ -259,8 +266,11 @@ def classify_sales(config: dict[str, Any], month: str, machine_ids: set[str] | N
         lessee = normalize_text(get_lessee(meta))
         if config["lessee"] and lessee != config["lessee"]:
             continue
+        # Our own app's sales come named by Ballbox and use its slot numbers; the slot mapping and the ignored
+        # test sales of the config are for the OurVend/Beetwallet slots.
+        from_ballbox_app = op.get("source") == "ballbox"
         ignore_key = (row["station_id"], row["slot"], int(round(row["amount"] * 100)))
-        if ignore_key in ignored_index:
+        if not from_ballbox_app and ignore_key in ignored_index:
             excluded_sales.append({
                 **row,
                 "machine_id": machine_id,
@@ -269,7 +279,8 @@ def classify_sales(config: dict[str, Any], month: str, machine_ids: set[str] | N
             })
             continue
 
-        product = normalize_text((((mapping_config.get("machines") or {}).get(machine_id) or {}).get(row["slot"])))
+        product = (normalize_text(op.get("producto")) if from_ballbox_app
+                   else normalize_text((((mapping_config.get("machines") or {}).get(machine_id) or {}).get(row["slot"]))))
         price_info = price_expectations.get(product) or {}
         expected_price = price_info.get("expected_price")
         if isinstance(expected_price, (int, float)):
@@ -282,6 +293,8 @@ def classify_sales(config: dict[str, Any], month: str, machine_ids: set[str] | N
                 evidence["amount_total"] += row["amount"]
             else:
                 price_status = "differs_from_expected"
+        elif product and from_ballbox_app:
+            price_status = "catalog_price"
         elif product:
             price_status = "expected_price_pending"
         else:
@@ -744,7 +757,7 @@ def lessee_machine_ids(config: dict[str, Any]) -> list[str]:
 def ballbox_secret() -> str:
     secret = normalize_text(os.getenv("BALLBOX_MACHINE_DATA_SHARED_SECRET"))
     if not secret:
-        raise SystemExit("missing BALLBOX_MACHINE_DATA_SHARED_SECRET (needed to read who has access to the machines)")
+        raise SystemExit("missing BALLBOX_MACHINE_DATA_SHARED_SECRET (needed to read the machines' sales and who has access to them)")
     return secret
 
 
@@ -790,13 +803,27 @@ def recipient_groups(access: dict[str, dict[str, Any]]) -> list[tuple[tuple[str,
     return sorted((machines, sorted(emails)) for machines, emails in groups.items())
 
 
-def render_report(config: dict[str, Any], month: str, machine_ids: set[str] | None = None) -> dict[str, Any]:
-    report = classify_sales(config, month, machine_ids)
+def month_sales(config: dict[str, Any], month: str, machine_ids: list[str], sales_json: str | None) -> dict[str, Any]:
+    """The month's sales from ballbox.app (or a saved answer of it), as an operations payload."""
+    answer = (ballbox_sales.load(Path(sales_json)) if sales_json
+              else ballbox_sales.fetch(BALLBOX_SALES_URL, ballbox_secret(), machine_ids, month, TIMEOUT) if machine_ids
+              else {"ok": True, "month": month, "machines": []})
+    if answer.get("month") != month:
+        raise ballbox_sales.BallboxSalesError(f"the sales are for {answer.get('month')}, not {month}")
+    sales = ballbox_sales.to_operations(answer, load_json(config["machines_path"], []) or [], config["ballbox_clubs"])
+    if sales["counts"]["other_club"] and not sales["counts"]["sales"]:
+        # Most likely the club was renamed in Ballbox: a report of zero sales would be wrong, not empty.
+        raise ballbox_sales.BallboxSalesError(f"every sale was made away from {config['ballbox_clubs']}; check ballbox_clubs")
+    return sales
+
+
+def render_report(config: dict[str, Any], month: str, operations_payload: dict[str, Any], machine_ids: set[str] | None = None) -> dict[str, Any]:
+    report = classify_sales(config, month, operations_payload, machine_ids)
     machine_report = collect_sales_report(
-        operations_payload=load_json(config["operations_path"], {}) or {},
+        operations_payload=operations_payload,
         inventory_payload=load_json(config["inventory_path"], {}) or {},
         mapping_payload=load_json(config["mapping_path"], {}) or {},
-        machines_meta=only_machines(load_json(config["machines_path"], []) or [], machine_ids),
+        machines_meta=ballbox_sales.with_station_keys(only_machines(load_json(config["machines_path"], []) or [], machine_ids)),
         target_lessee=config["lessee"],
         month_key=month,
     )
@@ -816,6 +843,8 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true", help="Build the preview and count recipients, no email, no state changes")
     parser.add_argument("--write-json", help="Write report JSON to path")
     parser.add_argument("--preview-path", help="Write HTML preview to this path")
+    parser.add_argument("--text-path", help="Also write the plain-text body to this path")
+    parser.add_argument("--sales-json", help="Render from a saved /api/internal/machine-sales answer instead of asking ballbox.app (only with --dry-run)")
     parser.add_argument("--force", action="store_true", help="Bypass the already-sent guard")
     args = parser.parse_args()
 
@@ -823,7 +852,16 @@ def main() -> int:
     if args.preview_path:
         config["preview_path"] = Path(args.preview_path)
     month = normalize_text(args.month) or config["default_month"]
-    full = render_report(config, month)
+    if args.sales_json and not args.dry_run:
+        raise SystemExit("--sales-json only renders: pass --dry-run")
+    machine_ids = lessee_machine_ids(config)
+    try:
+        sales = month_sales(config, month, machine_ids, args.sales_json)
+    except ballbox_sales.BallboxSalesError as exc:
+        # Nothing goes out without the month's sales.
+        print(json.dumps({"status": "no_sales_data", "month": month, "error": str(exc)}, ensure_ascii=False, indent=2))
+        return 1
+    full = render_report(config, month, sales)
     report = full["report"]
 
     if args.write_json:
@@ -833,8 +871,9 @@ def main() -> int:
 
     subject = build_subject(config["subject_prefix"], config["lessee_label"], month)
     write_text(config["preview_path"], full["preview_html"])
+    if args.text_path:
+        write_text(Path(args.text_path), full["text"])
 
-    machine_ids = lessee_machine_ids(config)
     # A dry run without the Ballbox secret still checks the render; it just cannot count recipients.
     can_ask = bool(normalize_text(os.getenv("BALLBOX_MACHINE_DATA_SHARED_SECRET"))) or not args.dry_run
     access = fetch_machine_access(machine_ids) if machine_ids and can_ask else {}
@@ -846,6 +885,13 @@ def main() -> int:
         "preview_path": str(config["preview_path"]),
         "totals": report["totals"],
         "machine_count": full["machine_count"],
+        "sales_source": "ballbox.app",
+        # Counts only, like everything printed here: lessee machines ballbox.app does not know, and sales a moved
+        # machine made away from the lessee's club (left out of the report).
+        "machines_unknown_in_ballbox": sales["counts"]["unknown_machines"],
+        "sales_other_club": sales["counts"]["other_club"],
+        # Our own app's test purchases (ballbox_sales.TEST_PRODUCT), left out of the report.
+        "sales_tests_excluded": sales["counts"]["test_sales"],
         # Counts only: addresses never reach stdout.
         "recipient_count": sum(len(emails) for _, emails in groups) if can_ask else None,
         "recipient_groups": len(groups) if can_ask else None,
@@ -860,6 +906,11 @@ def main() -> int:
     if not config["enabled"]:
         print(json.dumps(json_safe({**summary, "status": "disabled"}), ensure_ascii=False, indent=2))
         return 0
+
+    if sales["unknown_machines"]:
+        # Its card would say it sold nothing: do not tell the client that.
+        print(json.dumps(json_safe({**summary, "status": "unknown_machines"}), ensure_ascii=False, indent=2))
+        return 1
 
     api_key = normalize_text(os.getenv("RESEND_API_KEY"))
     if not api_key:
@@ -896,7 +947,7 @@ def main() -> int:
     for to in config["cc_emails"]:
         send(to, full, "ballbox", machine_ids)
     for group_machines, emails in groups:
-        rendered = render_report(config, month, set(group_machines))
+        rendered = render_report(config, month, sales, set(group_machines))
         for to in emails:
             send(to, rendered, "access", list(group_machines))
     for to, ids in machines_by_email(access, "turned_off").items():
