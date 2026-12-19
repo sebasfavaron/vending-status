@@ -15,6 +15,9 @@ current — see `README.md` for the repo's actual day-to-day documentation entry
   made at. Only the lessee's club counts (`ballbox_clubs`, default `Lasaigues`). Same email layout.
 - No email without that answer; in Actions a read-only check runs before the attempt marker. The
   workflow no longer fetches Beetwallet. Detail: `README.md` -> "Monthly report in Actions".
+- Test purchases of our own app (product named with `prueba`/`fake`/`test`: "Prueba Ballbox",
+  "Tubo de pelotas FAKE") are left out of the report and only counted; Beetwallet tests stay in
+  `ignored_sales`.
 - Depends on the ballbox endpoint being deployed; before that a run fails with `no_sales_data`
   and sends nothing.
 

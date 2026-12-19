@@ -890,6 +890,8 @@ def main() -> int:
         # machine made away from the lessee's club (left out of the report).
         "machines_unknown_in_ballbox": sales["counts"]["unknown_machines"],
         "sales_other_club": sales["counts"]["other_club"],
+        # Our own app's test purchases (ballbox_sales.TEST_PRODUCT), left out of the report.
+        "sales_tests_excluded": sales["counts"]["test_sales"],
         # Counts only: addresses never reach stdout.
         "recipient_count": sum(len(emails) for _, emails in groups) if can_ask else None,
         "recipient_groups": len(groups) if can_ask else None,

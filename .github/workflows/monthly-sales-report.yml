@@ -186,7 +186,7 @@ jobs:
           [[ "$MODE" == render ]] && args+=(--dry-run)
           [[ "$FORCE" == true ]] && args+=(--force)
           python3 scripts/send_monthly_sales_report.py "${args[@]}" > "$RUNNER_TEMP/send.json" || true
-          jq -r '"status=\(.status) month=\(.month) machines=\(.machine_count) unknown_in_ballbox=\(.machines_unknown_in_ballbox // "-") with_access=\(.recipient_count) groups=\(.recipient_groups) machines_without_access=\(.machines_without_access) turned_off=\(.turned_off_count) sent=\(.sent // "-") failed=\(.failed // "-")"' "$RUNNER_TEMP/send.json"
+          jq -r '"status=\(.status) month=\(.month) machines=\(.machine_count) unknown_in_ballbox=\(.machines_unknown_in_ballbox // "-") tests_excluded=\(.sales_tests_excluded // "-") with_access=\(.recipient_count) groups=\(.recipient_groups) machines_without_access=\(.machines_without_access) turned_off=\(.turned_off_count) sent=\(.sent // "-") failed=\(.failed // "-")"' "$RUNNER_TEMP/send.json"
           status="$(jq -r .status "$RUNNER_TEMP/send.json")"
           case "$MODE:$status" in
             render:preview_built|send:sent) ;;

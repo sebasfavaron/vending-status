@@ -122,6 +122,12 @@ UTC with Beetwallet).
 
 - Product names: our own app's sales use the product Ballbox sold; Beetwallet sales keep the slot
   mapping of `config/adidas_slot_products.json` and its `ignored_sales`, as before.
+- Test purchases: Ballbox has no test flag on products or purchases, so an own-app sale whose
+  product name has the word `prueba`, `pruebas`, `fake` or `test` (whole word, any case;
+  `ballbox_sales.TEST_PRODUCT`) is left out and only counted (`sales_tests_excluded`). Today that is
+  "Prueba Ballbox" ($100) and "Tubo de pelotas FAKE" ($1.000); no real product's name matches. The
+  product description is not read ("Bullpadel Next Tubo" says "Producto de prueba" and is real).
+  Name a real product with one of those words and its sales drop out of the report.
 - Club: each sale says where the machine stood. Only sales made at the lessee's club count:
   `ballbox_clubs` in `config/monthly_sales_report.json` (club ids or names), default `Lasaigues`
   for `adidas`. TCN 2601070184 left Lasaigues Almagro for Premium Padel Center on 2026-10-30; what

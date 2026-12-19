@@ -181,6 +181,32 @@ class MonthlySalesFromBallbox(Harness):
         self.assertIn("Se registraron 2 ventas por $31.000", html)
         self.assertEqual((self.summary["sales_source"], self.summary["sales_other_club"]), ("ballbox.app", 1))
 
+    def test_test_purchases_never_reach_the_report(self):
+        own = {"source": "ballbox", "slot": "21"}
+        self.sales = answer(sales={"m1": [sale(1), sale(4, product="Prueba Ballbox", amountMinor=10_000, **own),
+                                          sale(5, product="Tubo de pelotas FAKE", amountMinor=100_000, **own),
+                                          sale(6, product="Bullpadel Next Tubo", amountMinor=2_000_000, **own)]})
+        code, emails, _ = self.run_main()
+        self.assertEqual(code, 0)
+        html = emails["ballbox@example.com"]
+        self.assertNotIn("Prueba Ballbox", html)
+        self.assertNotIn("FAKE", html)
+        # A real product whose admin description says "Producto de prueba" still counts: only the name is read.
+        self.assertIn("Bullpadel Next Tubo", html)
+        self.assertIn("Se registraron 2 ventas por $21.000", html)
+        self.assertEqual(self.summary["sales_tests_excluded"], 2)
+
+    def test_test_words_match_whole_words_of_our_own_app_only(self):
+        import ballbox_sales
+        own = lambda name: {"source": "ballbox", "product": name}
+        self.assertTrue(ballbox_sales.is_test_sale(own("Prueba Ballbox")))
+        self.assertTrue(ballbox_sales.is_test_sale(own("Tubo de pelotas FAKE")))
+        self.assertTrue(ballbox_sales.is_test_sale(own("Grip test")))
+        for real in ("Tubo Speed RX", "Grip x1 Blanco Adidas", "Bullpadel Next Tubo", "Testarossa grip", "Comprueba"):
+            self.assertFalse(ballbox_sales.is_test_sale(own(real)), real)
+        # A Beetwallet sale has no product name; its tests are the config's ignored_sales.
+        self.assertFalse(ballbox_sales.is_test_sale({"source": "beetwallet", "product": "Prueba"}))
+
     def test_argentina_month_and_day(self):
         # 2026-10-31 23:30 in Argentina is 2026-11-01 02:30 UTC: still October, on the 31st.
         self.sales = answer(sales={"m1": [sale(1, at="2026-11-01T02:30:00Z")]})

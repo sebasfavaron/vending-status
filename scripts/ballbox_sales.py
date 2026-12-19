@@ -11,6 +11,7 @@ keeps its layout: `monto` in whole pesos, `fecha` in Argentina time (UTC-3), `es
 `station_id` from `config/machines_metadata.json`.
 """
 import json
+import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,12 @@ AR_TZ = timezone(timedelta(hours=-3))
 # Sales made while the machine stood at this club are the lessee's. A machine that moved on (TCN 2601070184
 # left Lasaigues Almagro for Premium Padel Center on 2026-10-30) keeps only what it sold at the lessee's club.
 DEFAULT_LESSEE_CLUBS = {"adidas": ["Lasaigues"]}
+# Our own app's test products: Ballbox has no test flag on a product or a purchase (2026-12-19), so a purchase whose
+# product name, as sold, has one of these words is a test and never reaches the client's report. Today that is
+# "Prueba Ballbox" ($100, category Pruebas) and "Tubo de pelotas FAKE" ($1.000); no real product's name has one.
+# A product's description is not read: "Bullpadel Next Tubo" says "Producto de prueba" and is a real sale.
+# Beetwallet sales carry no product name; their tests stay in the config's `ignored_sales` (slot and amount).
+TEST_PRODUCT = re.compile(r"\b(prueba|pruebas|fake|test)\b", re.IGNORECASE)
 
 
 class BallboxSalesError(RuntimeError):
@@ -30,6 +37,10 @@ class BallboxSalesError(RuntimeError):
 
 def norm(value: Any) -> str:
     return str(value or "").strip()
+
+
+def is_test_sale(sale: dict[str, Any]) -> bool:
+    return norm(sale.get("source")) == "ballbox" and bool(TEST_PRODUCT.search(norm(sale.get("product"))))
 
 
 def station_key(meta: dict[str, Any]) -> str:
@@ -73,7 +84,7 @@ def club_matches(sale: dict[str, Any], clubs: list[str]) -> bool:
 def to_operations(answer: dict[str, Any], machines_meta: list[dict[str, Any]], clubs: list[str]) -> dict[str, Any]:
     """Operations payload for the report, plus counts that never name a sale (this repo's logs are public)."""
     meta_by_id = {norm(row.get("machine_id")): row for row in machines_meta if norm(row.get("machine_id"))}
-    operations, other_club, unknown = [], 0, []
+    operations, other_club, tests, unknown = [], 0, 0, []
     for machine in answer.get("machines") or []:
         machine_id = norm(machine.get("externalMachineId"))
         meta = meta_by_id.get(machine_id)
@@ -83,6 +94,9 @@ def to_operations(answer: dict[str, Any], machines_meta: list[dict[str, Any]], c
             unknown.append(machine_id)
             continue
         for sale in machine.get("sales") or []:
+            if is_test_sale(sale):
+                tests += 1
+                continue
             if not club_matches(sale, clubs):
                 other_club += 1
                 continue
@@ -100,6 +114,6 @@ def to_operations(answer: dict[str, Any], machines_meta: list[dict[str, Any]], c
     return {
         "meta": {"source": "ballbox.app", "month": answer.get("month"), "generated_at": datetime.now(timezone.utc).isoformat()},
         "operations": operations,
-        "counts": {"sales": len(operations), "other_club": other_club, "unknown_machines": len(unknown)},
+        "counts": {"sales": len(operations), "other_club": other_club, "test_sales": tests, "unknown_machines": len(unknown)},
         "unknown_machines": unknown,
     }
