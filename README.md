@@ -112,15 +112,40 @@ A person can turn the report off in Ballbox's Mi cuenta: the recipients endpoint
 (`turnedOff`) and they get nothing. Every send, failure and turned-off person is reported to
 `POST https://ballbox.app/api/internal/email-log` and shows up in Ballbox's `/admin/emails`.
 
+Sales come from ballbox.app since 2026-12-19, not from Beetwallet (no longer used: Sheraton sells
+with Ballbox's own app since 2026-11-19, Unicenter since December). `scripts/ballbox_sales.py` asks
+`POST https://ballbox.app/api/internal/machine-sales` (same secret, by `machine_id`, read-only) for
+the Argentina month (UTC-3) and gets both payment paths counted the way the admin counts them: a
+finished Beetwallet operation, or an approved QR purchase with a confirmed delivery and no refund.
+Refunded or undelivered purchases are not sales. Days and the month are Argentina time (they were
+UTC with Beetwallet).
+
+- Product names: our own app's sales use the product Ballbox sold; Beetwallet sales keep the slot
+  mapping of `config/adidas_slot_products.json` and its `ignored_sales`, as before.
+- Club: each sale says where the machine stood. Only sales made at the lessee's club count:
+  `ballbox_clubs` in `config/monthly_sales_report.json` (club ids or names), default `Lasaigues`
+  for `adidas`. TCN 2601070184 left Lasaigues Almagro for Premium Padel Center on 2026-10-30; what
+  it sells there is not Adidas's.
+- No email without the month's sales: if ballbox.app does not answer, answers another month, or
+  does not know a machine of the lessee, the run fails (`no_sales_data`, `unknown_machines`). In
+  Actions a read-only check runs before the attempt marker, so that failure leaves the backup runs
+  of the 2nd and 3rd free to try again.
+
 | send mode | what happens |
 |---|---|
-| `render` | fetch Beetwallet, build the report, no email |
-| `send` (default, and the cron) | render + one email per person with access, and Ballbox's copy |
+| `render` | read ballbox.app's sales and recipients, build the report, no email |
+| `send` (default, and the cron) | check, then render + one email per person with access, and Ballbox's copy |
+
+Render locally without sending: `python3 scripts/send_monthly_sales_report.py --month 2026-12
+--dry-run --preview-path out.html --text-path out.txt`, with the secret in the environment, or
+`--sales-json saved-answer.json` to render a saved `/api/internal/machine-sales` answer offline
+(only with `--dry-run`).
 
 It refuses a month before 2026-11 (sent from the Pi) and a month that already has a
 `monthly-report-sent-YYYY-MM` artifact, unless `force` is set.
 
-Secrets: `BEET_USERNAME`, `BEET_PASSWORD`, `RESEND_API_KEY`, `BALLBOX_MACHINE_DATA_SHARED_SECRET`, `MONTHLY_REPORT_CC_EMAILS`, and `MONTHLY_REPORT_CONFIG_TGZ_B64`,
+Secrets: `RESEND_API_KEY`, `BALLBOX_MACHINE_DATA_SHARED_SECRET`, `MONTHLY_REPORT_CC_EMAILS`, and `MONTHLY_REPORT_CONFIG_TGZ_B64`
+(`BEET_USERNAME` and `BEET_PASSWORD` are no longer read by this workflow; the sales feed still uses them),
 a base64 tarball of `config/monthly_sales_report.json`, `config/adidas_slot_products.json` and
 `config/machines_metadata.json`. Rebuild it whenever one of those changes:
 
@@ -137,8 +162,8 @@ Gotchas:
   names come from `config/adidas_slot_products.json`. The render was byte-identical with and
   without it for 2026-08, 2026-09 and 2026-10.
 - GitHub turns off the cron of a public repo after 60 days without commits.
-- `scripts/fetch_beetwallet_operations.py` pages 10 operations per request; the full history
-  took 2.5 min on 2026-10-23.
+- `scripts/fetch_beetwallet_operations.py` (sales feed only now) pages 10 operations per request;
+  the full history took 2.5 min on 2026-10-23.
 - The Telegram notices in `send_monthly_sales_report.py` are skipped on the runner (no
   `telegram-notify` there). A failed run shows up as a GitHub Actions failure email instead.
 
@@ -220,7 +245,8 @@ the alert.
 The second Beetwallet operator account (`BEET2_`, where the Tortuguitas reader charges since
 2026-10-30) goes to `SALES_FEED_STATE_DIR` only, never to `data/`: the monthly Adidas report
 reads `data/beetwallet_operations.json`. When its fetch fails, the run still sends the first
-account's sales and Telegram says so once.
+account's sales and Telegram says so once. (The monthly report no longer reads that file; it asks
+ballbox.app.)
 
 Actions gotchas:
 

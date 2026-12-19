@@ -1,7 +1,9 @@
 # Adidas monthly sales report. Replaces ballbox-monthly-sales-report.timer on the Pi
 # (pi-config systemd/user/), which ran scripts/run_monthly_sales_report.sh on the 1st at 07:00 ART.
 #
-# One job, no review step (Sebas, 2026-12-01): fetches Beetwallet, renders the report and emails it.
+# One job, no review step (Sebas, 2026-12-01): reads the month's sales from ballbox.app, renders the report and
+# emails it. Sales come from POST ballbox.app/api/internal/machine-sales (both payment paths, counted as in the
+# admin, Argentina month); Beetwallet is no longer read here (2026-12-19). Without that answer nothing is sent.
 # Recipients come from the Ballbox admin, not from this repo: whoever has access to each machine gets
 # the report of the machines they can see (POST ballbox.app/api/internal/machine-recipients, secret
 # BALLBOX_MACHINE_DATA_SHARED_SECRET), except who turned it off in Ballbox's Mi cuenta. Ballbox's copy, with every
@@ -15,7 +17,7 @@
 # Ballbox ops digest flags any month without monthly-report-sent-YYYY-MM from the 2nd on.
 #
 # Send mode: workflow_dispatch input `send_mode`; the cron always sends.
-#   render - build the report only, no email (checks secrets and data)
+#   render - build the report only, no email (checks secrets and ballbox.app's sales)
 #   send   - render + send to everyone with access, and Ballbox's copy
 #
 # Guards: refuses a month sent from the Pi (before FIRST_ACTIONS_MONTH) and a month that already
@@ -147,11 +149,18 @@ jobs:
           printf '%s' "$MONTHLY_REPORT_CONFIG_TGZ_B64" | base64 -d | tar -xzf - config/monthly_sales_report.json config/adidas_slot_products.json config/machines_metadata.json
           ls config/
 
-      - name: Fetch Beetwallet operations
+      # Read-only (no email): fails here, before the attempt marker, when ballbox.app cannot give the month's
+      # sales or recipients (endpoint not deployed, outage), so the backup runs on the 2nd and 3rd still try.
+      - name: Check ballbox.app's sales and recipients
+        if: env.MODE == 'send'
         env:
-          BEET_USERNAME: ${{ secrets.BEET_USERNAME }}
-          BEET_PASSWORD: ${{ secrets.BEET_PASSWORD }}
-        run: python3 scripts/fetch_beetwallet_operations.py > /dev/null
+          BALLBOX_MACHINE_DATA_SHARED_SECRET: ${{ secrets.BALLBOX_MACHINE_DATA_SHARED_SECRET }}
+          MONTHLY_REPORT_STATE_DIR: ${{ runner.temp }}/check-state
+        run: |
+          python3 scripts/send_monthly_sales_report.py --month "$MONTH" --dry-run --preview-path "$RUNNER_TEMP/check.html" > "$RUNNER_TEMP/check.json" || true
+          jq -r '"check status=\(.status) month=\(.month) machines=\(.machine_count // "-") unknown_in_ballbox=\(.machines_unknown_in_ballbox // "-") with_access=\(.recipient_count // "-")"' "$RUNNER_TEMP/check.json"
+          [[ "$(jq -r .status "$RUNNER_TEMP/check.json")" == preview_built ]] || { echo "::error::ballbox.app did not give the month's sales; nothing was sent"; exit 1; }
+          [[ "$(jq -r .machines_unknown_in_ballbox "$RUNNER_TEMP/check.json")" == 0 ]] || { echo "::error::a machine of the lessee is unknown in ballbox.app; nothing was sent"; exit 1; }
 
       # From here on emails can go out: a scheduled backup run must not retry this month.
       - if: env.MODE == 'send'
@@ -177,7 +186,7 @@ jobs:
           [[ "$MODE" == render ]] && args+=(--dry-run)
           [[ "$FORCE" == true ]] && args+=(--force)
           python3 scripts/send_monthly_sales_report.py "${args[@]}" > "$RUNNER_TEMP/send.json" || true
-          jq -r '"status=\(.status) month=\(.month) machines=\(.machine_count) with_access=\(.recipient_count) groups=\(.recipient_groups) machines_without_access=\(.machines_without_access) turned_off=\(.turned_off_count) sent=\(.sent // "-") failed=\(.failed // "-")"' "$RUNNER_TEMP/send.json"
+          jq -r '"status=\(.status) month=\(.month) machines=\(.machine_count) unknown_in_ballbox=\(.machines_unknown_in_ballbox // "-") with_access=\(.recipient_count) groups=\(.recipient_groups) machines_without_access=\(.machines_without_access) turned_off=\(.turned_off_count) sent=\(.sent // "-") failed=\(.failed // "-")"' "$RUNNER_TEMP/send.json"
           status="$(jq -r .status "$RUNNER_TEMP/send.json")"
           case "$MODE:$status" in
             render:preview_built|send:sent) ;;
