@@ -203,6 +203,12 @@ class MonthlySalesFromBallbox(Harness):
         code, emails, _ = self.run_main()
         self.assertEqual((code, emails, self.summary["status"]), (1, {}, "no_sales_data"))
 
+    def test_no_sale_at_the_lessee_club_means_no_email(self):
+        other = {"clubId": "club_x", "clubName": "Renamed"}
+        self.sales = answer(sales={"m1": [sale(1, **other)], "m2": [sale(2, **other)]})
+        code, emails, _ = self.run_main()
+        self.assertEqual((code, emails, self.summary["status"]), (1, {}, "no_sales_data"))
+
     def test_a_machine_ballbox_does_not_know_means_no_email(self):
         self.sales = answer(known={"m2": False})
         code, emails, _ = self.run_main()

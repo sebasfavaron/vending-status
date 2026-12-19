@@ -810,7 +810,11 @@ def month_sales(config: dict[str, Any], month: str, machine_ids: list[str], sale
               else {"ok": True, "month": month, "machines": []})
     if answer.get("month") != month:
         raise ballbox_sales.BallboxSalesError(f"the sales are for {answer.get('month')}, not {month}")
-    return ballbox_sales.to_operations(answer, load_json(config["machines_path"], []) or [], config["ballbox_clubs"])
+    sales = ballbox_sales.to_operations(answer, load_json(config["machines_path"], []) or [], config["ballbox_clubs"])
+    if sales["counts"]["other_club"] and not sales["counts"]["sales"]:
+        # Most likely the club was renamed in Ballbox: a report of zero sales would be wrong, not empty.
+        raise ballbox_sales.BallboxSalesError(f"every sale was made away from {config['ballbox_clubs']}; check ballbox_clubs")
+    return sales
 
 
 def render_report(config: dict[str, Any], month: str, operations_payload: dict[str, Any], machine_ids: set[str] | None = None) -> dict[str, Any]:

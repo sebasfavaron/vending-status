@@ -127,7 +127,8 @@ UTC with Beetwallet).
   for `adidas`. TCN 2601070184 left Lasaigues Almagro for Premium Padel Center on 2026-10-30; what
   it sells there is not Adidas's.
 - No email without the month's sales: if ballbox.app does not answer, answers another month, or
-  does not know a machine of the lessee, the run fails (`no_sales_data`, `unknown_machines`). In
+  does not know a machine of the lessee, or every sale of the month was made away from
+  `ballbox_clubs` (a renamed club), the run fails (`no_sales_data`, `unknown_machines`). In
   Actions a read-only check runs before the attempt marker, so that failure leaves the backup runs
   of the 2nd and 3rd free to try again.
 
