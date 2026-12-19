@@ -108,8 +108,11 @@ class Harness(unittest.TestCase):
                 code = report.main()
             except SystemExit as exc:
                 code = exc.code
-        emails = {call.kwargs["json"]["to"][0]: call.kwargs["json"]["html"] for call in posted.call_args_list if call.args[0] == report.RESEND_API_URL}
-        self.summary = json.loads(printed.call_args_list[-1].args[0]) if printed.call_args_list else {}
+        self.resend = [call.kwargs["json"] for call in posted.call_args_list if call.args[0] == report.RESEND_API_URL]
+        self.stderr = "".join(str(call.args[0]) for call in printed.call_args_list if call.kwargs.get("file") is sys.stderr)
+        emails = {payload["to"][0]: payload["html"] for payload in self.resend}
+        stdout = [call for call in printed.call_args_list if call.kwargs.get("file") is not sys.stderr]
+        self.summary = json.loads(stdout[-1].args[0]) if stdout else {}
         return code, emails, asked
 
 
@@ -256,6 +259,101 @@ class MonthlySalesFromBallbox(Harness):
         code, emails, _ = self.run_main("--sales-json", str(path))
         self.assertNotEqual(code, 0)
         self.assertEqual(emails, {})
+
+
+
+class PreviewAndCorrected(Harness):
+    """--preview-to: the full report to Sebas only, leaving the month's real send untouched. --corrected marks it."""
+
+    def test_preview_goes_only_to_sebas(self):
+        code, emails, asked = self.run_main("--preview-to", report.PREVIEW_RECIPIENT)
+        self.assertEqual(code, 0)
+        self.assertEqual([payload["to"] for payload in self.resend], [["sebastianfavaron@gmail.com"]])
+        self.assertTrue(all("cc" not in payload and "bcc" not in payload for payload in self.resend))
+        # Every machine of the lessee, as in Ballbox's copy; nobody with access is even looked up.
+        self.assertIn("MaquinaUno", emails["sebastianfavaron@gmail.com"])
+        self.assertIn("MaquinaDos", emails["sebastianfavaron@gmail.com"])
+        self.assertEqual(asked, [])
+        self.assertEqual((self.summary["status"], self.summary["preview_recipients"]), ("preview_sent", ["sebastianfavaron@gmail.com"]))
+        # The recipient list is printed before the send.
+        self.assertIn("preview recipients: sebastianfavaron@gmail.com", self.stderr)
+
+    def test_preview_to_anyone_else_is_refused_before_any_email(self):
+        for other in ("ana@club.example", "ballbox@example.com", "", "sebastianfavaron@gmail.com,ana@club.example",
+                      "SebastianFavaron@gmail.com.evil.example"):
+            code, emails, asked = self.run_main("--preview-to", other)
+            self.assertEqual((code, emails, asked, self.sales_asked), (1, {}, [], []), other)
+            self.assertEqual(self.summary["status"], "preview_recipient_refused")
+
+    def test_preview_leaves_the_real_send_untouched(self):
+        self.run_main("--preview-to", report.PREVIEW_RECIPIENT, "--corrected")
+        # No sent log (the month's guard) and nothing in Ballbox's email log.
+        self.assertFalse(report.SENT_LOG_PATH.exists())
+        self.assertEqual(self.logged, [])
+        # The real send still goes out afterwards.
+        code, emails, _ = self.run_main()
+        self.assertEqual(code, 0)
+        self.assertEqual(len(emails), 3)
+
+    def test_corrected_marks_subject_and_top_of_the_body(self):
+        self.run_main("--preview-to", report.PREVIEW_RECIPIENT, "--corrected")
+        payload = self.resend[0]
+        self.assertEqual(payload["subject"], "Ballbox · Adidas: resumen ventas 2026-10 · Versión corregida")
+        self.assertTrue(payload["text"].startswith("Versión corregida del reporte de octubre 2026."))
+        self.assertIn("Versión corregida del reporte de octubre 2026.", payload["html"])
+        self.assertLess(payload["html"].index("Versión corregida"), payload["html"].index("Monto total"))
+        self.assertIs(self.summary["corrected"], True)
+
+    def test_november_note_says_what_changed(self):
+        self.assertEqual(report.correction_note("2026-11"),
+                         "Versión corregida del reporte de noviembre 2026. Reemplaza al enviado el 1 de diciembre: "
+                         "ahora incluye las ventas pagadas con QR desde la app de Ballbox.")
+
+    def test_not_corrected_by_default(self):
+        self.run_main("--preview-to", report.PREVIEW_RECIPIENT)
+        self.assertNotIn("corregida", self.resend[0]["subject"])
+        self.assertNotIn("corregida", self.resend[0]["html"])
+        self.assertNotIn("corregida", self.resend[0]["text"])
+
+    def test_corrected_client_send_marks_every_email(self):
+        code, emails, _ = self.run_main("--corrected")
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.resend), 3)
+        for payload in self.resend:
+            self.assertTrue(payload["subject"].endswith("· Versión corregida"))
+            self.assertIn("Versión corregida del reporte de octubre 2026.", payload["html"])
+
+
+class WorkflowPreviewMode(unittest.TestCase):
+    """The workflow's preview mode uploads no marker and gives the script only Sebas's address."""
+
+    def setUp(self):
+        try:
+            import yaml
+        except ImportError:
+            self.skipTest("PyYAML not installed")
+        self.workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "monthly-sales-report.yml").read_text())
+        self.steps = self.workflow["jobs"]["send"]["steps"]
+
+    def test_markers_only_in_send_mode(self):
+        uploads = [step for step in self.steps if str(step.get("uses", "")).startswith("actions/upload-artifact")]
+        self.assertEqual(sorted(step["with"]["name"] for step in uploads),
+                         ["monthly-report-attempt-${{ env.MONTH }}", "monthly-report-sent-${{ env.MONTH }}"])
+        for step in uploads:
+            self.assertEqual(step.get("if"), "env.MODE == 'send'")
+        # The attempt marker's file is written only in send mode too.
+        writer = [step for step in self.steps if "attempt.json" in str(step.get("run", ""))]
+        self.assertTrue(writer)
+        self.assertTrue(all(step.get("if") == "env.MODE == 'send'" for step in writer))
+
+    def test_preview_passes_only_sebas_and_no_copy_list(self):
+        send = next(step for step in self.steps if step.get("name") == "Render and send")
+        self.assertIn('[[ "$MODE" == preview ]] && args+=(--preview-to sebastianfavaron@gmail.com)', send["run"])
+        self.assertEqual(send["env"]["MONTHLY_REPORT_CC_EMAILS"],
+                         "${{ needs.check.outputs.mode == 'send' && secrets.MONTHLY_REPORT_CC_EMAILS || '' }}")
+        self.assertIn("preview", self.workflow[True]["workflow_dispatch"]["inputs"]["send_mode"]["options"])
+        # The cron never previews nor marks a report as corrected.
+        self.assertEqual(self.workflow[True]["workflow_dispatch"]["inputs"]["corrected"]["default"], False)
 
 
 if __name__ == "__main__":

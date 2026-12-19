@@ -17,8 +17,14 @@
 # Ballbox ops digest flags any month without monthly-report-sent-YYYY-MM from the 2nd on.
 #
 # Send mode: workflow_dispatch input `send_mode`; the cron always sends.
-#   render - build the report only, no email (checks secrets and ballbox.app's sales)
-#   send   - render + send to everyone with access, and Ballbox's copy
+#   render  - build the report only, no email (checks secrets and ballbox.app's sales)
+#   preview - render + one email with every machine to Sebas only (sebastianfavaron@gmail.com, fixed in the script's
+#             PREVIEW_RECIPIENT: the script refuses any other address). Nobody with access, no Ballbox copy, no
+#             attempt/sent artifact, no Ballbox email log: the month's real send and its guards are untouched.
+#   send    - render + send to everyone with access, and Ballbox's copy
+#
+# `corrected` (dispatch only, the cron never sets it) marks the report as a corrected version: "Versión corregida"
+# in the subject and a line at the top (send_monthly_sales_report.CORRECTION_NOTES). Works with preview and send.
 #
 # Guards: refuses a month sent from the Pi (before FIRST_ACTIONS_MONTH) and a month that already
 # has a monthly-report-sent-YYYY-MM artifact, unless `force` is set. A scheduled run that finds
@@ -35,9 +41,9 @@ on:
   workflow_dispatch:
     inputs:
       send_mode:
-        description: "send | render"
+        description: "send | render | preview (only to Sebas)"
         type: choice
-        options: [send, render]
+        options: [send, render, preview]
         default: send
       month:
         description: "YYYY-MM (empty = last completed month)"
@@ -45,6 +51,10 @@ on:
         default: ""
       force:
         description: "Resend a month that already went to the client"
+        type: boolean
+        default: false
+      corrected:
+        description: "Mark it as a corrected version (subject and a line at the top)"
         type: boolean
         default: false
 
@@ -77,7 +87,7 @@ jobs:
           INPUT_MODE: ${{ inputs.send_mode }}
         run: |
           mode="${INPUT_MODE:-send}"
-          case "$mode" in render|send) ;; *) echo "::error::unknown send mode '$mode'"; exit 1 ;; esac
+          case "$mode" in render|preview|send) ;; *) echo "::error::unknown send mode '$mode'"; exit 1 ;; esac
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
           echo "send mode: $mode"
 
@@ -127,6 +137,7 @@ jobs:
     timeout-minutes: 30
     env:
       FORCE: ${{ inputs.force || false }}
+      CORRECTED: ${{ inputs.corrected || false }}
       MONTH: ${{ needs.check.outputs.month }}
       MODE: ${{ needs.check.outputs.mode }}
     steps:
@@ -178,18 +189,27 @@ jobs:
         env:
           RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
           BALLBOX_MACHINE_DATA_SHARED_SECRET: ${{ secrets.BALLBOX_MACHINE_DATA_SHARED_SECRET }}
-          MONTHLY_REPORT_CC_EMAILS: ${{ secrets.MONTHLY_REPORT_CC_EMAILS }}
+          # A preview never sees Ballbox's copy list (the script ignores it there too).
+          MONTHLY_REPORT_CC_EMAILS: ${{ needs.check.outputs.mode == 'send' && secrets.MONTHLY_REPORT_CC_EMAILS || '' }}
           MONTHLY_REPORT_STATE_DIR: ${{ runner.temp }}/state
         run: |
-          [[ "$MODE" == render || -n "$MONTHLY_REPORT_CC_EMAILS" ]] || echo "::warning::secret MONTHLY_REPORT_CC_EMAILS is empty; Ballbox gets no copy"
+          [[ "$MODE" != send || -n "$MONTHLY_REPORT_CC_EMAILS" ]] || echo "::warning::secret MONTHLY_REPORT_CC_EMAILS is empty; Ballbox gets no copy"
           args=(--month "$MONTH" --preview-path "$RUNNER_TEMP/preview.html")
           [[ "$MODE" == render ]] && args+=(--dry-run)
-          [[ "$FORCE" == true ]] && args+=(--force)
+          [[ "$MODE" == preview ]] && args+=(--preview-to sebastianfavaron@gmail.com)
+          [[ "$FORCE" == true && "$MODE" == send ]] && args+=(--force)
+          [[ "$CORRECTED" == true ]] && args+=(--corrected)
           python3 scripts/send_monthly_sales_report.py "${args[@]}" > "$RUNNER_TEMP/send.json" || true
-          jq -r '"status=\(.status) month=\(.month) machines=\(.machine_count) unknown_in_ballbox=\(.machines_unknown_in_ballbox // "-") tests_excluded=\(.sales_tests_excluded // "-") with_access=\(.recipient_count) groups=\(.recipient_groups) machines_without_access=\(.machines_without_access) turned_off=\(.turned_off_count) sent=\(.sent // "-") failed=\(.failed // "-")"' "$RUNNER_TEMP/send.json"
+          jq -r '"status=\(.status) month=\(.month) corrected=\(.corrected) machines=\(.machine_count) unknown_in_ballbox=\(.machines_unknown_in_ballbox // "-") tests_excluded=\(.sales_tests_excluded // "-") with_access=\(.recipient_count) groups=\(.recipient_groups) machines_without_access=\(.machines_without_access) turned_off=\(.turned_off_count) sent=\(.sent // "-") failed=\(.failed // "-")"' "$RUNNER_TEMP/send.json"
+          if [[ "$MODE" == preview ]]; then
+            # Sebas's own address, the only one a preview may go to: printed so the run shows who got it.
+            echo "preview recipients: $(jq -r '(.preview_recipients // []) | join(", ")' "$RUNNER_TEMP/send.json")"
+            [[ "$(jq -c '.preview_recipients // []' "$RUNNER_TEMP/send.json")" == '["sebastianfavaron@gmail.com"]' || "$(jq -r .status "$RUNNER_TEMP/send.json")" != preview_sent ]] \
+              || { echo "::error::a preview went to someone other than Sebas"; exit 1; }
+          fi
           status="$(jq -r .status "$RUNNER_TEMP/send.json")"
           case "$MODE:$status" in
-            render:preview_built|send:sent) ;;
+            render:preview_built|preview:preview_sent|send:sent) ;;
             *) echo "::error::send step ended with status '$status'"; exit 1 ;;
           esac
 
