@@ -5,6 +5,13 @@ Sebas's global task system (`/home/sebas/work/tasks/`), not here. This file is a
 record the T-034 change per that task's own requirement to keep both touched repos' plan docs
 current — see `README.md` for the repo's actual day-to-day documentation entry point.
 
+## Corrected report and preview to Sebas (2026-12-19)
+
+- `send_mode=preview` emails the full report only to Sebas (`PREVIEW_RECIPIENT`, enforced in the script and checked
+  in the workflow), with no marker artifacts and no Ballbox email log. `corrected=true` adds "Versión corregida" to
+  the subject and a line at the top (`CORRECTION_NOTES`). Used for the corrected November 2026 report: the one sent
+  on 2026-12-01 read only Beetwallet and missed Sheraton's QR sales from 2026-11-19.
+
 ## Monthly report reads ballbox.app (2026-12-19, BallBoxVending I8)
 
 - The Adidas monthly report read sales from Beetwallet (`data/beetwallet_operations.json`), which is

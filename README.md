@@ -141,7 +141,13 @@ UTC with Beetwallet).
 | send mode | what happens |
 |---|---|
 | `render` | read ballbox.app's sales and recipients, build the report, no email |
+| `preview` | render + one email with every machine to `sebastianfavaron@gmail.com` only (`PREVIEW_RECIPIENT`; any other address is refused before anything is sent). No Ballbox copy, nobody with access, no attempt/sent artifact, nothing in Ballbox's email log, so the month's real send is untouched |
 | `send` (default, and the cron) | check, then render + one email per person with access, and Ballbox's copy |
+
+`corrected` (dispatch input, `--corrected`; the cron never sets it) marks a report as a corrected version: the
+subject ends in "· Versión corregida" and a line at the top says what changed (`CORRECTION_NOTES` per month, fixed
+in the repo, never typed in the run). Review it with `send_mode=preview corrected=true`; resend it to the client
+with `send_mode=send corrected=true force=true` (the month already has its sent artifact).
 
 Render locally without sending: `python3 scripts/send_monthly_sales_report.py --month 2026-12
 --dry-run --preview-path out.html --text-path out.txt`, with the secret in the environment, or

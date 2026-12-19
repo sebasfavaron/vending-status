@@ -40,6 +40,16 @@ TIMEOUT = 30
 STATE_DIR = Path(os.environ.get("MONTHLY_REPORT_STATE_DIR") or "/home/sebas/runtime/ballbox/state")
 SENT_LOG_PATH = STATE_DIR / "monthly_sales_report_sent.json"
 TELEGRAM_NOTIFY = Path("/home/sebas/.agents/skills/telegram-notify/telegram-notify")
+# The one address a preview (--preview-to) may go to: Sebas reviews a report before it reaches the client.
+# Anything else is refused before any email, so a preview can never reach a client or Ballbox's copy list.
+PREVIEW_RECIPIENT = "sebastianfavaron@gmail.com"
+SPANISH_MONTHS = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre",
+                  "octubre", "noviembre", "diciembre"]
+# --corrected: what changed, per month, in the line at the top of the email. Fixed text in the repo, never a
+# workflow input, because it goes to the client as is. A month without an entry gets the generic line.
+CORRECTION_NOTES = {
+    "2026-11": "Reemplaza al enviado el 1 de diciembre: ahora incluye las ventas pagadas con QR desde la app de Ballbox.",
+}
 
 PALETTE_TEAL = "#004f64"
 PALETTE_GOLD = "#ffb800"
@@ -419,8 +429,16 @@ def classify_sales(config: dict[str, Any], month: str, operations_payload: dict[
     }
 
 
-def build_subject(prefix: str, lessee_label: str, month: str) -> str:
-    return f"{prefix} · {lessee_label}: resumen ventas {month}"
+def build_subject(prefix: str, lessee_label: str, month: str, corrected: bool = False) -> str:
+    subject = f"{prefix} · {lessee_label}: resumen ventas {month}"
+    return f"{subject} · Versión corregida" if corrected else subject
+
+
+def correction_note(month: str) -> str:
+    """The line at the top of a corrected report (--corrected), in the client's words."""
+    year, number = month.split("-")
+    note = CORRECTION_NOTES.get(month, "Reemplaza a la versión enviada antes.")
+    return f"Versión corregida del reporte de {SPANISH_MONTHS[int(number) - 1]} {year}. {note}"
 
 
 def build_horizontal_chart(rows: list[dict[str, Any]], *, label_key: str, value_key: str, value_formatter, bar_color: str, detail_formatter=None) -> str:
@@ -483,9 +501,10 @@ def build_top_story_lines(report: dict[str, Any]) -> list[str]:
     return lines
 
 
-def build_text_body(report: dict[str, Any], lessee_label: str) -> str:
+def build_text_body(report: dict[str, Any], lessee_label: str, note: str = "") -> str:
     totals = report["totals"]
     lines = [
+        *([note, ""] if note else []),
         f"Resumen mensual de ventas — {lessee_label}",
         "",
         f"Período: {report['month']}",
@@ -582,10 +601,12 @@ def build_machine_mix_section(machine_report: dict[str, Any], *, interactive: bo
     )
 
 
-def build_html_body(report: dict[str, Any], machine_report: dict[str, Any], lessee_label: str, logo_url: str | None, *, interactive: bool = True, dark_mode_css: bool = True) -> str:
+def build_html_body(report: dict[str, Any], machine_report: dict[str, Any], lessee_label: str, logo_url: str | None, *, interactive: bool = True, dark_mode_css: bool = True, note: str = "") -> str:
     totals = report["totals"]
     top_story_lines = build_top_story_lines(report)
-    preheader = " · ".join(top_story_lines[:3])
+    preheader = " · ".join([note, *top_story_lines[:3]] if note else top_story_lines[:3])
+    note_html = (f"<div class='bbm-panel' style='margin-top:20px;background:#fff8e1;border:1px solid {PALETTE_GOLD};border-radius:14px;"
+                 f"padding:12px 16px;color:#5c4400;font-size:14px;line-height:1.5'><strong>{escape(note)}</strong></div>") if note else ""
     metric_cards = [
         ("Ventas", str(totals["ventas"])),
         ("Monto total", money(totals["monto_total"])),
@@ -674,6 +695,7 @@ def build_html_body(report: dict[str, Any], machine_report: dict[str, Any], less
             </tr>
             <tr>
               <td class="bbm-content" style="padding:0 28px 30px 28px;background:#f5f7fb;">
+                {note_html}
                 <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:20px;"><tr>{cards_html}</tr></table>
                 <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:6px;"><tr>{summary_html}</tr></table>
                 <div class="bbm-panel" style="margin-top:8px;background:#ffffff;border:1px solid #e9ecf1;border-radius:18px;padding:18px 20px;">
@@ -817,7 +839,7 @@ def month_sales(config: dict[str, Any], month: str, machine_ids: list[str], sale
     return sales
 
 
-def render_report(config: dict[str, Any], month: str, operations_payload: dict[str, Any], machine_ids: set[str] | None = None) -> dict[str, Any]:
+def render_report(config: dict[str, Any], month: str, operations_payload: dict[str, Any], machine_ids: set[str] | None = None, note: str = "") -> dict[str, Any]:
     report = classify_sales(config, month, operations_payload, machine_ids)
     machine_report = collect_sales_report(
         operations_payload=operations_payload,
@@ -830,9 +852,9 @@ def render_report(config: dict[str, Any], month: str, operations_payload: dict[s
     return {
         "report": report,
         "machine_count": len(machine_report["machine_sections"]),
-        "text": build_text_body(report, config["lessee_label"]),
-        "preview_html": build_html_body(report, machine_report, config["lessee_label"], config["logo_url"], interactive=False, dark_mode_css=True),
-        "html": build_html_body(report, machine_report, config["lessee_label"], config["logo_url"], interactive=False, dark_mode_css=False),
+        "text": build_text_body(report, config["lessee_label"], note),
+        "preview_html": build_html_body(report, machine_report, config["lessee_label"], config["logo_url"], interactive=False, dark_mode_css=True, note=note),
+        "html": build_html_body(report, machine_report, config["lessee_label"], config["logo_url"], interactive=False, dark_mode_css=False, note=note),
     }
 
 
@@ -846,7 +868,16 @@ def main() -> int:
     parser.add_argument("--text-path", help="Also write the plain-text body to this path")
     parser.add_argument("--sales-json", help="Render from a saved /api/internal/machine-sales answer instead of asking ballbox.app (only with --dry-run)")
     parser.add_argument("--force", action="store_true", help="Bypass the already-sent guard")
+    parser.add_argument("--preview-to", help=f"Email the full report only to this address, which must be {PREVIEW_RECIPIENT}: "
+                                             "nobody with access, no Ballbox copy, no Ballbox email log, no sent log")
+    parser.add_argument("--corrected", action="store_true", help="Mark the report as a corrected version (subject and a line at the top)")
     args = parser.parse_args()
+    preview_to = normalize_text(args.preview_to)
+    if args.preview_to is not None and preview_to != PREVIEW_RECIPIENT:
+        print(json.dumps({"status": "preview_recipient_refused", "error": f"--preview-to only goes to {PREVIEW_RECIPIENT}"}, ensure_ascii=False, indent=2))
+        return 1
+    if preview_to and args.dry_run:
+        raise SystemExit("--preview-to sends one email: leave out --dry-run")
 
     config = load_config(Path(args.config))
     if args.preview_path:
@@ -861,7 +892,8 @@ def main() -> int:
         # Nothing goes out without the month's sales.
         print(json.dumps({"status": "no_sales_data", "month": month, "error": str(exc)}, ensure_ascii=False, indent=2))
         return 1
-    full = render_report(config, month, sales)
+    note = correction_note(month) if args.corrected else ""
+    full = render_report(config, month, sales, note=note)
     report = full["report"]
 
     if args.write_json:
@@ -869,19 +901,21 @@ def main() -> int:
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(json_safe(report), ensure_ascii=False, indent=2) + "\n")
 
-    subject = build_subject(config["subject_prefix"], config["lessee_label"], month)
+    subject = build_subject(config["subject_prefix"], config["lessee_label"], month, args.corrected)
     write_text(config["preview_path"], full["preview_html"])
     if args.text_path:
         write_text(Path(args.text_path), full["text"])
 
     # A dry run without the Ballbox secret still checks the render; it just cannot count recipients.
-    can_ask = bool(normalize_text(os.getenv("BALLBOX_MACHINE_DATA_SHARED_SECRET"))) or not args.dry_run
+    # A preview goes to one fixed address and never asks who has access.
+    can_ask = not preview_to and (bool(normalize_text(os.getenv("BALLBOX_MACHINE_DATA_SHARED_SECRET"))) or not args.dry_run)
     access = fetch_machine_access(machine_ids) if machine_ids and can_ask else {}
     groups = recipient_groups(access)
     summary = {
         "status": "preview_built" if args.dry_run else ("disabled" if not config["enabled"] else "ready"),
         "month": month,
         "subject": subject,
+        "corrected": args.corrected,
         "preview_path": str(config["preview_path"]),
         "totals": report["totals"],
         "machine_count": full["machine_count"],
@@ -916,6 +950,9 @@ def main() -> int:
     if not api_key:
         raise SystemExit("missing RESEND_API_KEY")
 
+    if preview_to:
+        return send_preview(config, api_key, preview_to, subject, full, summary)
+
     already_sent = load_month_log(SENT_LOG_PATH).get(month)
     if already_sent and not args.force:
         print(json.dumps(json_safe({**summary, "status": "skipped_already_sent", "previously_sent": already_sent}), ensure_ascii=False, indent=2))
@@ -933,7 +970,7 @@ def main() -> int:
         entry = {"recipient": to, "subject": subject, "machineIds": ballbox_ids(ids)}
         try:
             result = send_resend_email(api_key, **sender, recipients=[to], subject=subject, text_body=rendered["text"],
-                                       html_body=rendered["html"], idempotency_key=f"monthly/{config['lessee']}/{month}/{key}/{to}")
+                                       html_body=rendered["html"], idempotency_key=f"monthly/{config['lessee']}/{month}{'/corrected' if args.corrected else ''}/{key}/{to}")
             resend_id = result.get("id") if isinstance(result, dict) else None
             resend_ids.append(resend_id)
             sent += 1
@@ -947,7 +984,7 @@ def main() -> int:
     for to in config["cc_emails"]:
         send(to, full, "ballbox", machine_ids)
     for group_machines, emails in groups:
-        rendered = render_report(config, month, sales, set(group_machines))
+        rendered = render_report(config, month, sales, set(group_machines), note=note)
         for to in emails:
             send(to, rendered, "access", list(group_machines))
     for to, ids in machines_by_email(access, "turned_off").items():
@@ -964,6 +1001,28 @@ def main() -> int:
         f"Ventas: {totals.get('ventas')} · Monto: ${money(totals.get('monto_total', 0))} · Anomalías: {totals.get('anomaly_count')}"
     )
     return 0 if status == "sent" else 1
+
+
+def send_preview(config: dict[str, Any], api_key: str, preview_to: str, subject: str, full: dict[str, Any], summary: dict[str, Any]) -> int:
+    """The full report (every machine of the lessee) to PREVIEW_RECIPIENT only. Writes no sent log and posts nothing
+    to Ballbox's email log, so the month's real send and its guards are untouched."""
+    recipients = [preview_to]
+    # Printed (stderr: stdout is the JSON summary) before anything is sent, and checked once more.
+    print(f"preview recipients: {', '.join(recipients)}", file=sys.stderr)
+    if recipients != [PREVIEW_RECIPIENT]:
+        print(json.dumps(json_safe({**summary, "status": "preview_recipient_refused"}), ensure_ascii=False, indent=2))
+        return 1
+    try:
+        result = send_resend_email(api_key, sender_name=config["sender_name"], sender_email=config["sender_email"],
+                                   reply_to=config["reply_to"], recipients=recipients, subject=subject,
+                                   text_body=full["text"], html_body=full["html"])
+    except Exception as exc:
+        print(f"preview send failed: {type(exc).__name__}", file=sys.stderr)
+        print(json.dumps(json_safe({**summary, "status": "failed", "sent": 0, "failed": 1}), ensure_ascii=False, indent=2))
+        return 1
+    print(json.dumps(json_safe({**summary, "status": "preview_sent", "preview_recipients": recipients, "sent": 1, "failed": 0,
+                                "resend_id": result.get("id") if isinstance(result, dict) else None}), ensure_ascii=False, indent=2))
+    return 0
 
 
 if __name__ == "__main__":
